@@ -878,3 +878,404 @@ func TestStage4MaxScalePerformance(t *testing.T) {
 		sumDur, expDur, len(expDoc), impDur, planDur, knownExpDur, knownSumDur)
 }
 
+func TestStage4LateScanBitemporalRegressions(t *testing.T) {
+	dir := t.TempDir()
+	store, err := OpenStore(dir)
+	if err != nil {
+		t.Fatalf("OpenStore: %v", err)
+	}
+	closed := false
+	t.Cleanup(func() {
+		if !closed {
+			_ = store.Close()
+		}
+	})
+	srv := NewServer(store)
+
+	resetBody := `{
+		"teams": [
+			{"team_id": "t1", "token": "tok-t1"}
+		],
+		"deployments": [
+			{"deployment_id": "d-first", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]},
+			{"deployment_id": "d-wdr-prev", "team_id": "t1", "criticality": 2, "windows": [0, 1, 2, 3, 4, 5, 6]},
+			{"deployment_id": "d-wdr-first", "team_id": "t1", "criticality": 2, "windows": [0, 1, 2, 3, 4, 5, 6]},
+			{"deployment_id": "d-amd", "team_id": "t1", "criticality": 4, "windows": [0, 1, 2, 3, 4, 5, 6]},
+			{"deployment_id": "d-short", "team_id": "t1", "criticality": 5, "windows": [0, 1, 2, 3, 4, 5, 6]}
+		],
+		"feed_token": "tok-feed",
+		"scanner_token": "tok-scan",
+		"ops_token": "tok-ops"
+	}`
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/_test/reset", "", "", resetBody); code != http.StatusNoContent {
+		t.Fatalf("reset got %d: %s", code, string(b))
+	}
+
+	// Seed releases on day 0 for five distinct packages (isolating each scenario cleanly).
+	seedReleases := []struct {
+		pkg  string
+		vers []string
+	}{
+		{"pkg-pub", []string{"1.0.0", "1.2.0"}},
+		{"pkg-wdr", []string{"1.0.0", "2.0.0"}},
+		{"pkg-narrow", []string{"1.0.0", "1.2.0", "1.5.0", "2.0.0", "3.0.0"}},
+		{"pkg-widen", []string{"1.0.0", "1.2.0", "1.5.0", "2.0.0", "3.0.0"}},
+		{"pkg-short", []string{"1.0.0", "1.5.0", "2.0.0"}},
+	}
+	relIdx := 0
+	for _, sr := range seedReleases {
+		for _, v := range sr.vers {
+			relIdx++
+			code, b := s4MustReq(t, srv, http.MethodPost, "/releases", "tok-feed", fmt.Sprintf("seed-rel-%d", relIdx),
+				fmt.Sprintf(`{"ecosystem":"wren","package":%q,"version":%q,"day":0}`, sr.pkg, v))
+			if code != http.StatusCreated {
+				t.Fatalf("seed release %s@%s got %d: %s", sr.pkg, v, code, string(b))
+			}
+		}
+	}
+
+	// Day 1: d-wdr-prev gets an initial safe scan (last_scan_day = 1).
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/deployments/d-wdr-prev/scans", "tok-scan", "sc-wdr-d1",
+		`{"day":1,"packages":[{"ecosystem":"wren","package":"pkg-wdr","version":"2.0.0"}]}`); code != http.StatusOK {
+		t.Fatalf("d-wdr-prev day 1 scan got %d: %s", code, string(b))
+	}
+
+	// Day 2: d-amd gets an initial safe scan (last_scan_day = 2); publish A-SHORT-WDR and A-SHORT-AMD for Scenario 4.
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/deployments/d-amd/scans", "tok-scan", "sc-amd-d2",
+		`{"day":2,"packages":[{"ecosystem":"wren","package":"pkg-narrow","version":"3.0.0"},{"ecosystem":"wren","package":"pkg-widen","version":"3.0.0"}]}`); code != http.StatusOK {
+		t.Fatalf("d-amd day 2 scan got %d: %s", code, string(b))
+	}
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories", "tok-feed", "adv-short-wdr",
+		`{"advisory_id":"A-SHORT-WDR","ecosystem":"wren","package":"pkg-short","ranges":[{"introduced":"1.0.0","fixed":"2.0.0"}],"severity":70,"likelihood":150,"day":2}`); code != http.StatusCreated {
+		t.Fatalf("publish A-SHORT-WDR got %d: %s", code, string(b))
+	}
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories", "tok-feed", "adv-short-amd",
+		`{"advisory_id":"A-SHORT-AMD","ecosystem":"wren","package":"pkg-short","ranges":[{"introduced":"1.0.0","fixed":"2.0.0"}],"severity":70,"likelihood":150,"day":2}`); code != http.StatusCreated {
+		t.Fatalf("publish A-SHORT-AMD got %d: %s", code, string(b))
+	}
+
+	// Day 3:
+	// - Scenario 3: publish A-NARROW ([1.0.0, 2.0.0), sev 50 -> +90d) and A-WIDEN ([1.0.0, 1.2.0), sev 50 -> +90d).
+	// - Scenario 4: scan d-short with vulnerable pkg-short@1.5.0 -> opens (d-short, A-SHORT-WDR) and (d-short, A-SHORT-AMD) on day 3.
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories", "tok-feed", "adv-narrow",
+		`{"advisory_id":"A-NARROW","ecosystem":"wren","package":"pkg-narrow","ranges":[{"introduced":"1.0.0","fixed":"2.0.0"}],"severity":50,"likelihood":100,"day":3}`); code != http.StatusCreated {
+		t.Fatalf("publish A-NARROW got %d: %s", code, string(b))
+	}
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories", "tok-feed", "adv-widen",
+		`{"advisory_id":"A-WIDEN","ecosystem":"wren","package":"pkg-widen","ranges":[{"introduced":"1.0.0","fixed":"1.2.0"}],"severity":50,"likelihood":100,"day":3}`); code != http.StatusCreated {
+		t.Fatalf("publish A-WIDEN got %d: %s", code, string(b))
+	}
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/deployments/d-short/scans", "tok-scan", "sc-short-d3",
+		`{"day":3,"packages":[{"ecosystem":"wren","package":"pkg-short","version":"1.5.0"}]}`); code != http.StatusOK {
+		t.Fatalf("d-short day 3 scan got %d: %s", code, string(b))
+	}
+
+	// Day 6: Scenario 2 advisory A-WDR published ([1.0.0, 2.0.0), sev 75 -> +30d).
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories", "tok-feed", "adv-wdr",
+		`{"advisory_id":"A-WDR","ecosystem":"wren","package":"pkg-wdr","ranges":[{"introduced":"1.0.0","fixed":"2.0.0"}],"severity":75,"likelihood":200,"day":6}`); code != http.StatusCreated {
+		t.Fatalf("publish A-WDR got %d: %s", code, string(b))
+	}
+
+	// Day 7: Scenario 1 advisory A-PUB7 published ([1.0.0, 1.2.0), sev 90 -> +7d).
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories", "tok-feed", "adv-pub7",
+		`{"advisory_id":"A-PUB7","ecosystem":"wren","package":"pkg-pub","ranges":[{"introduced":"1.0.0","fixed":"1.2.0"}],"severity":90,"likelihood":300,"day":7}`); code != http.StatusCreated {
+		t.Fatalf("publish A-PUB7 got %d: %s", code, string(b))
+	}
+
+	// Day 9: Scenario 3 amendments:
+	// - A-NARROW narrows to [1.0.0, 1.2.0) and severity 90 (excluding 1.5.0 from day 9 onward).
+	// - A-WIDEN widens to [1.0.0, 2.0.0) and severity 90 (including 1.5.0 from day 9 onward).
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories/A-NARROW/amendments", "tok-feed", "amd-narrow-d9",
+		`{"day":9,"ranges":[{"introduced":"1.0.0","fixed":"1.2.0"}],"severity":90}`); code != http.StatusOK {
+		t.Fatalf("amend A-NARROW got %d: %s", code, string(b))
+	}
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories/A-WIDEN/amendments", "tok-feed", "amd-widen-d9",
+		`{"day":9,"ranges":[{"introduced":"1.0.0","fixed":"2.0.0"}],"severity":90}`); code != http.StatusOK {
+		t.Fatalf("amend A-WIDEN got %d: %s", code, string(b))
+	}
+
+	// Day 10: Scenario 2 withdrawal of A-WDR on day 10.
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories/A-WDR/withdrawal", "tok-feed", "wdr-awdr-d10",
+		`{"day":10}`); code != http.StatusOK {
+		t.Fatalf("withdraw A-WDR got %d: %s", code, string(b))
+	}
+
+	// Day 11: Scenario 4 closes both (d-short, A-SHORT-WDR) via withdrawal and (d-short, A-SHORT-AMD) via narrowing amendment -> closedSpans [3, 11).
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories/A-SHORT-WDR/withdrawal", "tok-feed", "wdr-short-d11",
+		`{"day":11}`); code != http.StatusOK {
+		t.Fatalf("withdraw A-SHORT-WDR got %d: %s", code, string(b))
+	}
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/advisories/A-SHORT-AMD/amendments", "tok-feed", "amd-short-d11",
+		`{"day":11,"ranges":[{"introduced":"1.0.0","fixed":"1.5.0"}]}`); code != http.StatusOK {
+		t.Fatalf("amend A-SHORT-AMD got %d: %s", code, string(b))
+	}
+
+	// Day 12: Advance highestAcceptedDay to 12, then deliver all 4 late-scan scenarios!
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/releases", "tok-feed", "rel-clock-12",
+		`{"ecosystem":"wren","package":"pkg-pub","version":"1.3.0","day":12}`); code != http.StatusCreated {
+		t.Fatalf("clock advance day 12 got %d: %s", code, string(b))
+	}
+
+	// 1) Scenario 1: First-ever late scan on d-first (len(scans) == 0) with day=4 < published_day=7 <= highestAcceptedDay=12.
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/deployments/d-first/scans", "tok-scan", "late-s1",
+		`{"day":4,"packages":[{"ecosystem":"wren","package":"pkg-pub","version":"1.0.0"}]}`); code != http.StatusOK {
+		t.Fatalf("late scan s1 got %d: %s", code, string(b))
+	}
+
+	// 2) Scenario 2: Late scans against later-withdrawn A-WDR (published=6, withdrawn=10):
+	//    - d-wdr-prev has last_scan_day=1 < e.Day=4 < p=6 < w=10 <= 12.
+	//    - d-wdr-first has len(scans)==0 and p=6 < e.Day=7 < w=10 <= 12.
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/deployments/d-wdr-prev/scans", "tok-scan", "late-s2a",
+		`{"day":4,"packages":[{"ecosystem":"wren","package":"pkg-wdr","version":"1.0.0"}]}`); code != http.StatusOK {
+		t.Fatalf("late scan s2a got %d: %s", code, string(b))
+	}
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/deployments/d-wdr-first/scans", "tok-scan", "late-s2b",
+		`{"day":7,"packages":[{"ecosystem":"wren","package":"pkg-wdr","version":"1.0.0"}]}`); code != http.StatusOK {
+		t.Fatalf("late scan s2b got %d: %s", code, string(b))
+	}
+
+	// 3) Scenario 3: Late scan on d-amd (last_scan_day=2 < e.Day=5 < amend_day=9 < 12) running 1.5.0 on both pkg-narrow and pkg-widen.
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/deployments/d-amd/scans", "tok-scan", "late-s3",
+		`{"day":5,"packages":[{"ecosystem":"wren","package":"pkg-narrow","version":"1.5.0"},{"ecosystem":"wren","package":"pkg-widen","version":"1.5.0"}]}`); code != http.StatusOK {
+		t.Fatalf("late scan s3 got %d: %s", code, string(b))
+	}
+
+	// 4) Scenario 4: Late safe scan on d-short (last_scan_day=3 < e.Day=8 < close_day=11 < 12) upgrading pkg-short to safe 2.0.0,
+	//    which must shorten existing closedSpans [3, 11) to [3, 8)!
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/deployments/d-short/scans", "tok-scan", "late-s4",
+		`{"day":8,"packages":[{"ecosystem":"wren","package":"pkg-short","version":"2.0.0"}]}`); code != http.StatusOK {
+		t.Fatalf("late scan s4 got %d: %s", code, string(b))
+	}
+
+	getExps := func(h http.Handler, query string) []ExposureView {
+		t.Helper()
+		path := "/exposures"
+		if query != "" {
+			path += "?" + query
+		}
+		code, b := s4MustReq(t, h, http.MethodGet, path, "tok-ops", "", "")
+		if code != http.StatusOK {
+			t.Fatalf("GET %s got %d: %s", path, code, string(b))
+		}
+		var out struct {
+			Exposures []ExposureView `json:"exposures"`
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		return out.Exposures
+	}
+
+	type s4Summary struct {
+		Day           int64 `json:"day"`
+		OpenExposures int   `json:"open_exposures"`
+		Overdue       int   `json:"overdue"`
+		ExploitedOpen int   `json:"exploited_open"`
+		Risk          int64 `json:"risk"`
+	}
+
+	getSummary := func(h http.Handler, query string) s4Summary {
+		t.Helper()
+		path := "/summary"
+		if query != "" {
+			path += "?" + query
+		}
+		code, b := s4MustReq(t, h, http.MethodGet, path, "tok-ops", "", "")
+		if code != http.StatusOK {
+			t.Fatalf("GET %s got %d: %s", path, code, string(b))
+		}
+		var out s4Summary
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatalf("unmarshal %s: %v", path, err)
+		}
+		return out
+	}
+
+	verifyAllScenarios := func(label string, h http.Handler, currentClock int64) {
+		t.Helper()
+
+		// --- Live state checks ---
+		// Only two exposures are open now (at day 12 or day 15):
+		// 1) (d-first, A-PUB7): opened_day=7, fix_by=14 (overdue=false on day 12, overdue=true on day 15)
+		// 2) (d-amd, A-WIDEN): opened_day=9, fix_by=16 (overdue=false on both day 12 and day 15)
+		live := getExps(h, "")
+		if len(live) != 2 {
+			t.Fatalf("[%s] expected 2 live exposures, got %d: %+v", label, len(live), live)
+		}
+		// Sorted by (deployment_id, advisory_id): d-amd/A-WIDEN then d-first/A-PUB7.
+		if live[0].DeploymentID != "d-amd" || live[0].AdvisoryID != "A-WIDEN" || live[0].OpenedDay != 9 || live[0].FixBy != 16 || live[0].Overdue {
+			t.Fatalf("[%s] Scenario 3b live d-amd/A-WIDEN mismatch: %+v", label, live[0])
+		}
+		wantPubOverdue := currentClock > 14
+		if live[1].DeploymentID != "d-first" || live[1].AdvisoryID != "A-PUB7" || live[1].OpenedDay != 7 || live[1].FixBy != 14 || live[1].Overdue != wantPubOverdue {
+			t.Fatalf("[%s] Scenario 1 live d-first/A-PUB7 mismatch (clock=%d): %+v", label, currentClock, live[1])
+		}
+		liveSum := getSummary(h, "")
+		wantOverdueCnt := 0
+		if wantPubOverdue {
+			wantOverdueCnt = 1
+		}
+		if liveSum.Day != currentClock || liveSum.OpenExposures != 2 || liveSum.Overdue != wantOverdueCnt {
+			t.Fatalf("[%s] live summary mismatch: %+v", label, liveSum)
+		}
+
+		// --- Scenario 1 historical as_of & known checks ---
+		for _, prePubDay := range []int64{4, 5, 6} {
+			exps := getExps(h, fmt.Sprintf("deployment_id=d-first&as_of=%d", prePubDay))
+			if len(exps) != 0 {
+				t.Fatalf("[%s] Scenario 1 expected 0 exposures on d-first at pre-publication as_of=%d, got %+v", label, prePubDay, exps)
+			}
+		}
+		expsPub7 := getExps(h, "deployment_id=d-first&as_of=7")
+		if len(expsPub7) != 1 || expsPub7[0].OpenedDay != 7 || expsPub7[0].FixBy != 14 {
+			t.Fatalf("[%s] Scenario 1 expected d-first exposed at as_of=7 with opened_day=7 fix_by=14, got %+v", label, expsPub7)
+		}
+		if exps := getExps(h, "deployment_id=d-first&as_of=8&known=11"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 1 expected 0 exposures at as_of=8&known=11 before late scan arrived, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-first&as_of=8&known=12"); len(exps) != 1 || exps[0].OpenedDay != 7 || exps[0].FixBy != 14 {
+			t.Fatalf("[%s] Scenario 1 expected d-first exposed at as_of=8&known=12 with opened_day=7 fix_by=14, got %+v", label, exps)
+		}
+
+		// --- Scenario 2 historical as_of & known checks (withdrawn advisory A-WDR: p=6, w=10) ---
+		if exps := getExps(h, "deployment_id=d-wdr-prev&as_of=5"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 2 expected 0 exposures on d-wdr-prev at as_of=5, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-wdr-prev&as_of=6"); len(exps) != 1 || exps[0].AdvisoryID != "A-WDR" || exps[0].OpenedDay != 6 || exps[0].FixBy != 36 {
+			t.Fatalf("[%s] Scenario 2 expected d-wdr-prev exposed at as_of=6 (opened_day=6 fix_by=36), got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-wdr-first&as_of=6"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 2 expected d-wdr-first unexposed at as_of=6 (scanned day 7), got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-wdr-prev&as_of=8"); len(exps) != 1 || exps[0].OpenedDay != 6 || exps[0].FixBy != 36 {
+			t.Fatalf("[%s] Scenario 2 expected d-wdr-prev exposed at as_of=8, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-wdr-first&as_of=8"); len(exps) != 1 || exps[0].AdvisoryID != "A-WDR" || exps[0].OpenedDay != 7 || exps[0].FixBy != 37 {
+			t.Fatalf("[%s] Scenario 2 expected d-wdr-first exposed at as_of=8 (opened_day=7 fix_by=37), got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-wdr-prev&as_of=10"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 2 expected d-wdr-prev unexposed at withdrawal day as_of=10, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-wdr-first&as_of=10"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 2 expected d-wdr-first unexposed at withdrawal day as_of=10, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-wdr-prev&as_of=8&known=11"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 2 expected d-wdr-prev unexposed at as_of=8&known=11, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-wdr-prev&as_of=8&known=12"); len(exps) != 1 || exps[0].OpenedDay != 6 {
+			t.Fatalf("[%s] Scenario 2 expected d-wdr-prev exposed at as_of=8&known=12, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-wdr-first&as_of=8&known=12"); len(exps) != 1 || exps[0].OpenedDay != 7 {
+			t.Fatalf("[%s] Scenario 2 expected d-wdr-first exposed at as_of=8&known=12, got %+v", label, exps)
+		}
+
+		// --- Scenario 3 historical as_of & known checks (amendment narrow & widen at day 9) ---
+		if exps := getExps(h, "deployment_id=d-amd&as_of=4"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 3 expected 0 exposures on d-amd at as_of=4, got %+v", label, exps)
+		}
+		// Days 5..8: ONLY A-NARROW was open (opened_day=5, severity on day read was 50 -> fix_by=95); A-WIDEN did not cover 1.5.0 yet!
+		for _, d := range []int64{5, 7, 8} {
+			exps := getExps(h, fmt.Sprintf("deployment_id=d-amd&as_of=%d", d))
+			if len(exps) != 1 || exps[0].AdvisoryID != "A-NARROW" || exps[0].OpenedDay != 5 || exps[0].FixBy != 95 {
+				t.Fatalf("[%s] Scenario 3 expected only A-NARROW (opened_day=5 fix_by=95) on d-amd at as_of=%d, got %+v", label, d, exps)
+			}
+		}
+		// Day 9..12: A-NARROW closed on day 9; A-WIDEN opened on day 9 with severity 90 -> fix_by=16!
+		for _, d := range []int64{9, 10, 12} {
+			exps := getExps(h, fmt.Sprintf("deployment_id=d-amd&as_of=%d", d))
+			if len(exps) != 1 || exps[0].AdvisoryID != "A-WIDEN" || exps[0].OpenedDay != 9 || exps[0].FixBy != 16 {
+				t.Fatalf("[%s] Scenario 3 expected only A-WIDEN (opened_day=9 fix_by=16) on d-amd at as_of=%d, got %+v", label, d, exps)
+			}
+		}
+		if exps := getExps(h, "deployment_id=d-amd&as_of=7&known=11"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 3 expected 0 exposures on d-amd at as_of=7&known=11, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-amd&as_of=7&known=12"); len(exps) != 1 || exps[0].AdvisoryID != "A-NARROW" || exps[0].OpenedDay != 5 || exps[0].FixBy != 95 {
+			t.Fatalf("[%s] Scenario 3 expected A-NARROW at as_of=7&known=12, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-amd&as_of=10&known=11"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 3 expected 0 exposures on d-amd at as_of=10&known=11, got %+v", label, exps)
+		}
+		if exps := getExps(h, "deployment_id=d-amd&as_of=10&known=12"); len(exps) != 1 || exps[0].AdvisoryID != "A-WIDEN" || exps[0].OpenedDay != 9 || exps[0].FixBy != 16 {
+			t.Fatalf("[%s] Scenario 3 expected A-WIDEN at as_of=10&known=12, got %+v", label, exps)
+		}
+
+		// --- Scenario 4 historical as_of & known checks (closedSpans [3, 11) shortened to [3, 8) by late safe scan) ---
+		if exps := getExps(h, "deployment_id=d-short&as_of=7"); len(exps) != 2 || exps[0].OpenedDay != 3 || exps[1].OpenedDay != 3 {
+			t.Fatalf("[%s] Scenario 4 expected 2 exposures on d-short at as_of=7, got %+v", label, exps)
+		}
+		for _, safeDay := range []int64{8, 9, 10, 11} {
+			if exps := getExps(h, fmt.Sprintf("deployment_id=d-short&as_of=%d", safeDay)); len(exps) != 0 {
+				t.Fatalf("[%s] Scenario 4 expected 0 exposures on d-short at shortened as_of=%d, got %+v", label, safeDay, exps)
+			}
+		}
+		// Before the late safe scan arrived (known=11), day 9 was still believed exposed to both!
+		if exps := getExps(h, "deployment_id=d-short&as_of=9&known=11"); len(exps) != 2 {
+			t.Fatalf("[%s] Scenario 4 expected 2 exposures on d-short at as_of=9&known=11, got %+v", label, exps)
+		}
+		// Once known=12 includes the late safe scan, day 9 has 0 exposures on d-short!
+		if exps := getExps(h, "deployment_id=d-short&as_of=9&known=12"); len(exps) != 0 {
+			t.Fatalf("[%s] Scenario 4 expected 0 exposures on d-short at as_of=9&known=12, got %+v", label, exps)
+		}
+
+		// --- Summary cross-check at as_of=9 (known=11 vs known=12 vs current knowledge) ---
+		// At as_of=9&known=11: only d-short had 2 exposures (A-SHORT-WDR, A-SHORT-AMD); none of the day-12 late scans existed yet!
+		sum9Known11 := getSummary(h, "as_of=9&known=11")
+		if sum9Known11.OpenExposures != 2 {
+			t.Fatalf("[%s] expected summary as_of=9&known=11 open_exposures=2, got %+v", label, sum9Known11)
+		}
+		// At as_of=9 (current knowledge) and as_of=9&known=12:
+		// - d-first/A-PUB7 (open [7, inf))
+		// - d-wdr-prev/A-WDR (open [6, 10))
+		// - d-wdr-first/A-WDR (open [7, 10))
+		// - d-amd/A-WIDEN (open [9, inf))
+		// - d-short has 0 (shortened to [3, 8))
+		// Total = 4 open exposures on day 9!
+		sum9Now := getSummary(h, "as_of=9")
+		sum9Known12 := getSummary(h, "as_of=9&known=12")
+		if sum9Now.OpenExposures != 4 || sum9Known12 != sum9Now {
+			t.Fatalf("[%s] expected summary as_of=9 and as_of=9&known=12 open_exposures=4 and equal, got now=%+v known12=%+v", label, sum9Now, sum9Known12)
+		}
+	}
+
+	// 1. Verify at fleet clock = 12 (known=12 has maxSeq == acceptSeq).
+	verifyAllScenarios("live-day12", srv, 12)
+
+	// 2. Advance fleet clock to 15 so known=12 now exercises maxSeq < acceptSeq (evaluatePairTimelineUpToLocked path) as well!
+	if code, b := s4MustReq(t, srv, http.MethodPost, "/releases", "tok-feed", "rel-clock-15",
+		`{"ecosystem":"wren","package":"pkg-pub","version":"1.4.0","day":15}`); code != http.StatusCreated {
+		t.Fatalf("clock advance day 15 got %d: %s", code, string(b))
+	}
+	verifyAllScenarios("live-day15", srv, 15)
+
+	// 3. Verify WAL restart durability (replaying uncompacted WalOpScanDeployment entries from disk via OpenStore).
+	if err := store.Close(); err != nil {
+		t.Fatalf("store.Close: %v", err)
+	}
+	closed = true
+
+	reopenedStore, err := OpenStore(dir)
+	if err != nil {
+		t.Fatalf("reopen OpenStore: %v", err)
+	}
+	defer func() { _ = reopenedStore.Close() }()
+	reopenedSrv := NewServer(reopenedStore)
+	verifyAllScenarios("wal-reopened-day15", reopenedSrv, 15)
+
+	// 4. Verify v4z export -> import into fresh store produces byte-identical re-export and identical bitemporal answers.
+	code, exportDoc := s4MustReq(t, reopenedSrv, http.MethodGet, "/_test/export", "", "", "")
+	if code != http.StatusOK {
+		t.Fatalf("export got %d: %s", code, string(exportDoc))
+	}
+	_, importedSrv, _ := s4SetupServer(t)
+	if code, b := s4MustReq(t, importedSrv, http.MethodPost, "/_test/import", "", "", string(exportDoc)); code != http.StatusNoContent {
+		t.Fatalf("import v4z got %d: %s", code, string(b))
+	}
+	_, reExportDoc := s4MustReq(t, importedSrv, http.MethodGet, "/_test/export", "", "", "")
+	if !bytes.Equal(exportDoc, reExportDoc) {
+		t.Fatalf("v4z re-export after late-scan import was not byte-identical")
+	}
+	verifyAllScenarios("v4z-imported-day15", importedSrv, 15)
+}
+
+

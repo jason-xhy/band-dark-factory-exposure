@@ -1865,10 +1865,10 @@ func (st *StoreState) applyWalEntry(e WalEntry) error {
 		scanEntry.ensureIndexed(st.releasesByCanon)
 		wasLateOrSameDay := st.insertDepScanLocked(e.DeploymentID, scanEntry)
 
-		if wasLateOrSameDay {
+		if wasLateOrSameDay || e.Day < st.highestAcceptedDay {
 			st.recomputeDeploymentExposuresLocked(e.DeploymentID)
 		} else {
-			// Fast O(|runningPkgs|) incremental path when scan.Day > previous last_scan_day!
+			// Fast O(|runningPkgs|) incremental path when scan.Day == highestAcceptedDay and > previous last_scan_day!
 			scanDay := e.Day
 			depExps := st.ensureDepExpMap(e.DeploymentID)
 			depClosed := st.ensureDepClosedMap(e.DeploymentID)
