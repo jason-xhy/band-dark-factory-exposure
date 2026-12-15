@@ -1,0 +1,1843 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+)
+
+const (
+	walMagic             uint32 = 0x45585032 // "EXP2"
+	maxWalPayloadSize    uint32 = 64 * 1024 * 1024
+	walCompactThreshold  int    = 2500
+	exportFormatTagV2    string = "exposure-stage-2-snapshot"
+	exportFormatVerV2    int64  = 2
+	exportChecksumPrefV2 string = "exposure-stage2-v2:"
+
+	exportFormatTagV1    string = "exposure-stage-1-snapshot"
+	exportFormatVerV1    int64  = 1
+	exportChecksumPrefV1 string = "exposure-stage1-v1:"
+)
+
+// ActiveTokenEntry is a deterministic key-value pair for serializing active tokens.
+type ActiveTokenEntry struct {
+	Token  string     `json:"token"`
+	Kind   CallerKind `json:"kind"`
+	TeamID string     `json:"team_id,omitempty"`
+}
+
+// SnapshotData holds the complete logical state of the Stage 2 Exposure service.
+type SnapshotData struct {
+	Teams              []Team              `json:"teams"`
+	ActiveTokens       []ActiveTokenEntry  `json:"active_tokens"`
+	UsedTokens         []string            `json:"used_tokens"`
+	Deployments        []Deployment        `json:"deployments"`
+	Releases           []Release           `json:"releases"`
+	Yanks              []Yank              `json:"yanks"`
+	Freezes            []Freeze            `json:"freezes"`
+	Advisories         []Advisory          `json:"advisories"`
+	OpenExposures      []StoredExposure    `json:"open_exposures"`
+	Plans              []Plan              `json:"plans"`
+	HighestAcceptedDay int64               `json:"highest_accepted_day"`
+	IdempotencyRecords []IdempotencyRecord `json:"idempotency_records"`
+}
+
+// DiskSnapshot wraps SnapshotData with crash-recovery generation metadata.
+type DiskSnapshot struct {
+	Generation uint64       `json:"generation"`
+	WalSeq     uint64       `json:"wal_seq"`
+	Data       SnapshotData `json:"data"`
+}
+
+// WalOp enumerates incremental durable mutations recorded in wal.log.
+type WalOp string
+
+const (
+	WalOpIdempOnly        WalOp = "idemp_only"
+	WalOpRotateToken      WalOp = "rotate_token"
+	WalOpAddRelease       WalOp = "add_release"
+	WalOpYankRelease      WalOp = "yank_release"
+	WalOpAddFreeze        WalOp = "add_freeze"
+	WalOpAddAdvisory      WalOp = "add_advisory"
+	WalOpFlagExploited    WalOp = "flag_exploited"
+	WalOpScanDeployment   WalOp = "scan_deployment"
+	WalOpChangeDeployment WalOp = "change_deployment"
+	WalOpAddPlan          WalOp = "add_plan"
+)
+
+// WalEntry is one atomic durable mutation + idempotency record.
+type WalEntry struct {
+	Generation uint64             `json:"generation"`
+	Seq        uint64             `json:"seq"`
+	Op         WalOp              `json:"op"`
+	Day        int64              `json:"day,omitempty"`
+	Idemp      *IdempotencyRecord `json:"idemp,omitempty"`
+
+	// WalOpRotateToken
+	Role     string `json:"role,omitempty"`
+	TeamID   string `json:"team_id,omitempty"`
+	NewToken string `json:"new_token,omitempty"`
+
+	// WalOpAddRelease
+	Release *Release `json:"release,omitempty"`
+
+	// WalOpYankRelease
+	Yank *Yank `json:"yank,omitempty"`
+
+	// WalOpAddFreeze
+	Freeze *Freeze `json:"freeze,omitempty"`
+
+	// WalOpAddAdvisory
+	Advisory *Advisory `json:"advisory,omitempty"`
+
+	// WalOpFlagExploited
+	AdvisoryID string `json:"advisory_id,omitempty"`
+
+	// WalOpScanDeployment & WalOpChangeDeployment
+	DeploymentID string           `json:"deployment_id,omitempty"`
+	ScanPackages []PackageVersion `json:"scan_packages,omitempty"`
+	Criticality  *int             `json:"criticality,omitempty"`
+	Windows      *[]int           `json:"windows,omitempty"`
+
+	// WalOpAddPlan
+	Plan *Plan `json:"plan,omitempty"`
+}
+
+type walTicket struct {
+	gen      uint64
+	seq      uint64
+	frame    []byte
+	finished bool
+	err      error
+}
+
+// PersistenceEngine manages snapshot.json and wal.log with leader-follower
+// group-commit fsync batching.
+type PersistenceEngine struct {
+	dir     string
+	walFile *os.File
+
+	syncMu    sync.Mutex
+	syncCond  *sync.Cond
+	pending   []*walTicket
+	flushing  bool
+	syncedGen uint64
+	syncedSeq uint64
+	walCount  int
+}
+
+func NewPersistenceEngine(dir string) (*PersistenceEngine, error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	pe := &PersistenceEngine{dir: dir}
+	pe.syncCond = sync.NewCond(&pe.syncMu)
+	return pe, nil
+}
+
+func (p *PersistenceEngine) Close() error {
+	_ = p.DrainAll()
+	p.syncMu.Lock()
+	defer p.syncMu.Unlock()
+	if p.walFile != nil {
+		err := p.walFile.Close()
+		p.walFile = nil
+		return err
+	}
+	return nil
+}
+
+func (p *PersistenceEngine) snapshotPath() string {
+	return filepath.Join(p.dir, "snapshot.json")
+}
+
+func (p *PersistenceEngine) walPath() string {
+	return filepath.Join(p.dir, "wal.log")
+}
+
+func (p *PersistenceEngine) Recover() (*DiskSnapshot, []WalEntry, error) {
+	var snap *DiskSnapshot
+	snapBytes, err := os.ReadFile(p.snapshotPath())
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, nil, fmt.Errorf("read snapshot: %w", err)
+		}
+	} else {
+		var loaded DiskSnapshot
+		if err := json.Unmarshal(snapBytes, &loaded); err != nil {
+			return nil, nil, fmt.Errorf("unmarshal snapshot: %w", err)
+		}
+		snap = &loaded
+	}
+
+	var entries []WalEntry
+	needCleanWal := false
+
+	wf, err := os.OpenFile(p.walPath(), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open wal: %w", err)
+	}
+
+	var validOffset int64
+	header := make([]byte, 12)
+	for {
+		_, err := io.ReadFull(wf, header)
+		if err == io.EOF {
+			break
+		}
+		if err == io.ErrUnexpectedEOF {
+			if err := wf.Truncate(validOffset); err != nil {
+				_ = wf.Close()
+				return nil, nil, fmt.Errorf("truncate partial wal header: %w", err)
+			}
+			_ = wf.Sync()
+			break
+		}
+		if err != nil {
+			_ = wf.Close()
+			return nil, nil, fmt.Errorf("read wal header: %w", err)
+		}
+
+		magic := binary.BigEndian.Uint32(header[0:4])
+		length := binary.BigEndian.Uint32(header[4:8])
+		expectedCRC := binary.BigEndian.Uint32(header[8:12])
+		if magic != walMagic || length > maxWalPayloadSize {
+			if err := wf.Truncate(validOffset); err != nil {
+				_ = wf.Close()
+				return nil, nil, fmt.Errorf("truncate corrupt wal frame: %w", err)
+			}
+			_ = wf.Sync()
+			break
+		}
+
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(wf, payload); err != nil {
+			if err := wf.Truncate(validOffset); err != nil {
+				_ = wf.Close()
+				return nil, nil, fmt.Errorf("truncate partial wal payload: %w", err)
+			}
+			_ = wf.Sync()
+			break
+		}
+
+		if crc32.ChecksumIEEE(payload) != expectedCRC {
+			if err := wf.Truncate(validOffset); err != nil {
+				_ = wf.Close()
+				return nil, nil, fmt.Errorf("truncate bad-crc wal payload: %w", err)
+			}
+			_ = wf.Sync()
+			break
+		}
+
+		validOffset += 12 + int64(length)
+
+		var entry WalEntry
+		if err := json.Unmarshal(payload, &entry); err != nil {
+			_ = wf.Close()
+			return nil, nil, fmt.Errorf("unmarshal wal entry: %w", err)
+		}
+		if snap != nil && entry.Generation == snap.Generation {
+			entries = append(entries, entry)
+		} else if snap != nil && entry.Generation != snap.Generation {
+			needCleanWal = true
+		}
+	}
+
+	_ = wf.Close()
+
+	if needCleanWal && len(entries) == 0 {
+		if err := p.resetWalFileLocked(); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		af, err := os.OpenFile(p.walPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return nil, nil, fmt.Errorf("reopen wal for append: %w", err)
+		}
+		p.walFile = af
+		p.walCount = len(entries)
+	}
+
+	if snap != nil {
+		p.syncedGen = snap.Generation
+		p.syncedSeq = snap.WalSeq + uint64(len(entries))
+	}
+
+	return snap, entries, nil
+}
+
+func EncodeWalFrame(entry WalEntry) ([]byte, error) {
+	payload, err := json.Marshal(entry)
+	if err != nil {
+		return nil, fmt.Errorf("marshal wal entry: %w", err)
+	}
+	frame := make([]byte, 12+len(payload))
+	binary.BigEndian.PutUint32(frame[0:4], walMagic)
+	binary.BigEndian.PutUint32(frame[4:8], uint32(len(payload)))
+	binary.BigEndian.PutUint32(frame[8:12], crc32.ChecksumIEEE(payload))
+	copy(frame[12:], payload)
+	return frame, nil
+}
+
+func (p *PersistenceEngine) EnqueueWal(gen, seq uint64, frame []byte) *walTicket {
+	t := &walTicket{
+		gen:   gen,
+		seq:   seq,
+		frame: frame,
+	}
+	p.syncMu.Lock()
+	p.pending = append(p.pending, t)
+	p.syncMu.Unlock()
+	return t
+}
+
+func (p *PersistenceEngine) FlushTicket(t *walTicket) (shouldCompact bool, err error) {
+	p.syncMu.Lock()
+	for {
+		if t.finished {
+			sc := p.walCount >= walCompactThreshold
+			errOut := t.err
+			p.syncMu.Unlock()
+			return sc, errOut
+		}
+		if p.syncedGen > t.gen || (p.syncedGen == t.gen && p.syncedSeq >= t.seq) {
+			sc := p.walCount >= walCompactThreshold
+			p.syncMu.Unlock()
+			return sc, nil
+		}
+		if !p.flushing && len(p.pending) > 0 {
+			p.runLeaderFlushLocked()
+			continue
+		}
+		p.syncCond.Wait()
+	}
+}
+
+func (p *PersistenceEngine) WaitSynced(gen, seq uint64) error {
+	if gen == 0 && seq == 0 {
+		return nil
+	}
+	p.syncMu.Lock()
+	for {
+		if p.syncedGen > gen || (p.syncedGen == gen && p.syncedSeq >= seq) {
+			p.syncMu.Unlock()
+			return nil
+		}
+		if !p.flushing && len(p.pending) > 0 {
+			err := p.runLeaderFlushLocked()
+			if err != nil {
+				p.syncMu.Unlock()
+				return err
+			}
+			continue
+		}
+		if !p.flushing && len(p.pending) == 0 {
+			p.syncMu.Unlock()
+			return nil
+		}
+		p.syncCond.Wait()
+	}
+}
+
+func (p *PersistenceEngine) DrainAll() error {
+	p.syncMu.Lock()
+	for {
+		if !p.flushing && len(p.pending) == 0 {
+			p.syncMu.Unlock()
+			return nil
+		}
+		if !p.flushing && len(p.pending) > 0 {
+			if err := p.runLeaderFlushLocked(); err != nil {
+				p.syncMu.Unlock()
+				return err
+			}
+			continue
+		}
+		p.syncCond.Wait()
+	}
+}
+
+func (p *PersistenceEngine) runLeaderFlushLocked() error {
+	p.flushing = true
+	batch := p.pending
+	p.pending = nil
+	wf := p.walFile
+	p.syncMu.Unlock()
+
+	err := p.writeAndSyncBatch(wf, batch)
+
+	p.syncMu.Lock()
+	p.flushing = false
+	if err == nil && len(batch) > 0 {
+		p.walCount += len(batch)
+		last := batch[len(batch)-1]
+		if last.gen > p.syncedGen || (last.gen == p.syncedGen && last.seq > p.syncedSeq) {
+			p.syncedGen = last.gen
+			p.syncedSeq = last.seq
+		}
+	}
+	for _, item := range batch {
+		item.err = err
+		item.finished = true
+	}
+	p.syncCond.Broadcast()
+	return err
+}
+
+func (p *PersistenceEngine) writeAndSyncBatch(wf *os.File, batch []*walTicket) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if wf == nil {
+		af, err := os.OpenFile(p.walPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		if err != nil {
+			return fmt.Errorf("open wal: %w", err)
+		}
+		p.syncMu.Lock()
+		p.walFile = af
+		p.syncMu.Unlock()
+		wf = af
+	}
+	if len(batch) == 1 {
+		if err := writeAll(wf, batch[0].frame); err != nil {
+			return fmt.Errorf("write wal frame: %w", err)
+		}
+	} else {
+		totalBytes := 0
+		for _, item := range batch {
+			totalBytes += len(item.frame)
+		}
+		var buf bytes.Buffer
+		buf.Grow(totalBytes)
+		for _, item := range batch {
+			buf.Write(item.frame)
+		}
+		if err := writeAll(wf, buf.Bytes()); err != nil {
+			return fmt.Errorf("write coalesced wal frames: %w", err)
+		}
+	}
+	if err := wf.Sync(); err != nil {
+		return fmt.Errorf("fsync wal: %w", err)
+	}
+	return nil
+}
+
+func (p *PersistenceEngine) WriteSnapshot(snap DiskSnapshot) error {
+	if err := p.DrainAll(); err != nil {
+		return err
+	}
+
+	raw, err := json.Marshal(snap)
+	if err != nil {
+		return fmt.Errorf("marshal snapshot: %w", err)
+	}
+
+	tmpPath := p.snapshotPath() + ".tmp"
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("open snapshot tmp: %w", err)
+	}
+	if err := writeAll(f, raw); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write snapshot tmp: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("fsync snapshot tmp: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close snapshot tmp: %w", err)
+	}
+	if err := os.Rename(tmpPath, p.snapshotPath()); err != nil {
+		return fmt.Errorf("rename snapshot: %w", err)
+	}
+	if err := syncDir(p.dir); err != nil {
+		return fmt.Errorf("fsync dir after snapshot: %w", err)
+	}
+
+	p.syncMu.Lock()
+	defer p.syncMu.Unlock()
+	if err := p.resetWalFileLocked(); err != nil {
+		return err
+	}
+	p.syncedGen = snap.Generation
+	p.syncedSeq = snap.WalSeq
+	p.syncCond.Broadcast()
+	return nil
+}
+
+func (p *PersistenceEngine) resetWalFileLocked() error {
+	if p.walFile != nil {
+		_ = p.walFile.Close()
+		p.walFile = nil
+	}
+	tmpWal := p.walPath() + ".tmp"
+	f, err := os.OpenFile(tmpWal, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("open wal tmp: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("fsync wal tmp: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close wal tmp: %w", err)
+	}
+	if err := os.Rename(tmpWal, p.walPath()); err != nil {
+		return fmt.Errorf("rename wal: %w", err)
+	}
+	if err := syncDir(p.dir); err != nil {
+		return fmt.Errorf("fsync dir after wal reset: %w", err)
+	}
+
+	af, err := os.OpenFile(p.walPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return fmt.Errorf("open fresh wal: %w", err)
+	}
+	p.walFile = af
+	p.walCount = 0
+	return nil
+}
+
+func writeAll(f *os.File, b []byte) error {
+	for len(b) > 0 {
+		n, err := f.Write(b)
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return nil
+	}
+	return closeErr
+}
+
+// ============================================================================
+// Stage 2 Fast Zero-Copy Export & Stage 1 / Stage 2 Import (§13 + Upgrades)
+// ============================================================================
+
+const maxSafeDay int64 = math.MaxInt64 - 10000
+
+func appendCanonicalSnapshotDataV2(dst []byte, data SnapshotData) ([]byte, error) {
+	activeRaw, err := json.Marshal(data.ActiveTokens)
+	if err != nil {
+		return nil, err
+	}
+	usedRaw, err := json.Marshal(data.UsedTokens)
+	if err != nil {
+		return nil, err
+	}
+	plansRaw, err := json.Marshal(data.Plans)
+	if err != nil {
+		return nil, err
+	}
+	idempRaw, err := json.Marshal(data.IdempotencyRecords)
+	if err != nil {
+		return nil, err
+	}
+
+	buf := dst
+
+	// teams
+	buf = append(buf, `{"teams":[`...)
+	for i, t := range data.Teams {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"team_id":"`...)
+		buf = append(buf, t.TeamID...)
+		buf = append(buf, `"}`...)
+	}
+
+	// active_tokens, used_tokens
+	buf = append(buf, `],"active_tokens":`...)
+	buf = append(buf, activeRaw...)
+	buf = append(buf, `,"used_tokens":`...)
+	buf = append(buf, usedRaw...)
+
+	// deployments
+	buf = append(buf, `,"deployments":[`...)
+	for i, d := range data.Deployments {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, d.DeploymentID...)
+		buf = append(buf, `","team_id":"`...)
+		buf = append(buf, d.TeamID...)
+		buf = append(buf, `","criticality":`...)
+		buf = strconv.AppendInt(buf, int64(d.Criticality), 10)
+		buf = append(buf, `,"windows":[`...)
+		for j, w := range d.Windows {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = strconv.AppendInt(buf, int64(w), 10)
+		}
+		buf = append(buf, `],"packages":[`...)
+		for j, pv := range d.Packages {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"ecosystem":"`...)
+			buf = append(buf, pv.Ecosystem...)
+			buf = append(buf, `","package":"`...)
+			buf = append(buf, pv.Package...)
+			buf = append(buf, `","version":"`...)
+			buf = append(buf, pv.Version...)
+			buf = append(buf, `"}`...)
+		}
+		buf = append(buf, `],"last_scan_day":`...)
+		if d.LastScanDay == nil {
+			buf = append(buf, "null}"...)
+		} else {
+			buf = strconv.AppendInt(buf, *d.LastScanDay, 10)
+			buf = append(buf, '}')
+		}
+	}
+
+	// releases
+	buf = append(buf, `],"releases":[`...)
+	for i, r := range data.Releases {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"ecosystem":"`...)
+		buf = append(buf, r.Ecosystem...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, r.Package...)
+		buf = append(buf, `","version":"`...)
+		buf = append(buf, r.Version...)
+		buf = append(buf, `","day":`...)
+		buf = strconv.AppendInt(buf, r.Day, 10)
+		buf = append(buf, '}')
+	}
+
+	// yanks
+	buf = append(buf, `],"yanks":[`...)
+	for i, y := range data.Yanks {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"ecosystem":"`...)
+		buf = append(buf, y.Ecosystem...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, y.Package...)
+		buf = append(buf, `","version":"`...)
+		buf = append(buf, y.Version...)
+		buf = append(buf, `","day":`...)
+		buf = strconv.AppendInt(buf, y.Day, 10)
+		buf = append(buf, '}')
+	}
+
+	// freezes
+	buf = append(buf, `],"freezes":[`...)
+	for i, f := range data.Freezes {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, f.DeploymentID...)
+		buf = append(buf, `","from":`...)
+		buf = strconv.AppendInt(buf, f.From, 10)
+		buf = append(buf, `,"until":`...)
+		buf = strconv.AppendInt(buf, f.Until, 10)
+		buf = append(buf, `,"day":`...)
+		buf = strconv.AppendInt(buf, f.Day, 10)
+		buf = append(buf, '}')
+	}
+
+	// advisories
+	buf = append(buf, `],"advisories":[`...)
+	for i, a := range data.Advisories {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"advisory_id":"`...)
+		buf = append(buf, a.AdvisoryID...)
+		buf = append(buf, `","ecosystem":"`...)
+		buf = append(buf, a.Ecosystem...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, a.Package...)
+		buf = append(buf, `","ranges":[`...)
+		for j, rng := range a.Ranges {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"introduced":`...)
+			if rng.Introduced == nil {
+				buf = append(buf, "null"...)
+			} else {
+				buf = append(buf, '"')
+				buf = append(buf, *rng.Introduced...)
+				buf = append(buf, '"')
+			}
+			buf = append(buf, `,"fixed":`...)
+			if rng.Fixed == nil {
+				buf = append(buf, "null}"...)
+			} else {
+				buf = append(buf, '"')
+				buf = append(buf, *rng.Fixed...)
+				buf = append(buf, `"}`...)
+			}
+		}
+		buf = append(buf, `],"severity":`...)
+		buf = strconv.AppendInt(buf, int64(a.Severity), 10)
+		buf = append(buf, `,"likelihood":`...)
+		buf = strconv.AppendInt(buf, int64(a.Likelihood), 10)
+		buf = append(buf, `,"published_day":`...)
+		buf = strconv.AppendInt(buf, a.PublishedDay, 10)
+		buf = append(buf, `,"exploited_day":`...)
+		if a.ExploitedDay == nil {
+			buf = append(buf, "null}"...)
+		} else {
+			buf = strconv.AppendInt(buf, *a.ExploitedDay, 10)
+			buf = append(buf, '}')
+		}
+	}
+
+	// open_exposures
+	buf = append(buf, `],"open_exposures":[`...)
+	for i := range data.OpenExposures {
+		e := &data.OpenExposures[i]
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, e.DeploymentID...)
+		buf = append(buf, `","advisory_id":"`...)
+		buf = append(buf, e.AdvisoryID...)
+		buf = append(buf, `","ecosystem":"`...)
+		buf = append(buf, e.Ecosystem...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, e.Package...)
+		buf = append(buf, `","version":"`...)
+		buf = append(buf, e.Version...)
+		buf = append(buf, `","opened_day":`...)
+		buf = strconv.AppendInt(buf, e.OpenedDay, 10)
+		buf = append(buf, `,"fix_by":`...)
+		buf = strconv.AppendInt(buf, e.FixBy, 10)
+		buf = append(buf, '}')
+	}
+
+	// plans, highest_accepted_day, idempotency_records
+	buf = append(buf, `],"plans":`...)
+	buf = append(buf, plansRaw...)
+	buf = append(buf, `,"highest_accepted_day":`...)
+	buf = strconv.AppendInt(buf, data.HighestAcceptedDay, 10)
+	buf = append(buf, `,"idempotency_records":`...)
+	buf = append(buf, idempRaw...)
+	buf = append(buf, '}')
+
+	return buf, nil
+}
+
+// MarshalExportDocument builds a signed/sealed Stage 2 ExportEnvelope in one zero-copy buffer.
+func MarshalExportDocument(data SnapshotData) ([]byte, error) {
+	estSize := 1024 + len(data.Teams)*48 + len(data.Deployments)*2200 +
+		len(data.Releases)*100 + len(data.Yanks)*100 + len(data.Freezes)*80 +
+		len(data.Advisories)*260 + len(data.OpenExposures)*240 + len(data.IdempotencyRecords)*300
+	buf := make([]byte, 0, estSize)
+
+	buf = append(buf, `{"format":"`...)
+	buf = append(buf, exportFormatTagV2...)
+	buf = append(buf, `","format_version":`...)
+	buf = strconv.AppendInt(buf, exportFormatVerV2, 10)
+	buf = append(buf, `,"sha256":"`...)
+	shaOffset := len(buf)
+	buf = append(buf, "0000000000000000000000000000000000000000000000000000000000000000"...)
+	buf = append(buf, `","data":`...)
+	dataStart := len(buf)
+
+	var err error
+	buf, err = appendCanonicalSnapshotDataV2(buf, data)
+	if err != nil {
+		return nil, err
+	}
+	dataEnd := len(buf)
+	buf = append(buf, '}')
+
+	h := sha256.New()
+	_, _ = h.Write([]byte(exportChecksumPrefV2))
+	_, _ = h.Write(buf[dataStart:dataEnd])
+	var sum [32]byte
+	h.Sum(sum[:0])
+	hex.Encode(buf[shaOffset:shaOffset+64], sum[:])
+
+	return buf, nil
+}
+
+// ParseAndVerifyImportDocument accepts BOTH Stage 2 exports AND Stage 1 exports,
+// upgrading Stage 1 packages to ecosystem "plain" and preserving all completed §12 responses.
+func ParseAndVerifyImportDocument(raw []byte) (SnapshotData, error) {
+	val, err := ParseStrictJSON(raw)
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	obj, err := val.RequireObject("format", "format_version", "sha256", "data")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	format, err := GetRequiredString(obj, "format")
+	if err != nil {
+		return SnapshotData{}, fmt.Errorf("invalid export format")
+	}
+	ver, err := GetRequiredInt64(obj, "format_version", 1, 2)
+	if err != nil {
+		return SnapshotData{}, fmt.Errorf("invalid export format_version")
+	}
+	gotSha, err := GetRequiredString(obj, "sha256")
+	if err != nil || len(gotSha) != 64 {
+		return SnapshotData{}, fmt.Errorf("invalid export checksum")
+	}
+	dataVal, ok := obj["data"]
+	if !ok || dataVal.Kind != JObject {
+		return SnapshotData{}, fmt.Errorf("missing data object")
+	}
+
+	switch {
+	case format == exportFormatTagV2 && ver == exportFormatVerV2:
+		parsedData, err := parseStrictSnapshotDataV2(dataVal)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		estSize := 512 + len(parsedData.Teams)*32 + len(parsedData.Deployments)*1500 +
+			len(parsedData.Releases)*80 + len(parsedData.Advisories)*200 + len(parsedData.OpenExposures)*192
+		canonicalRaw, err := appendCanonicalSnapshotDataV2(make([]byte, 0, estSize), parsedData)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		h := sha256.New()
+		_, _ = h.Write([]byte(exportChecksumPrefV2))
+		_, _ = h.Write(canonicalRaw)
+		expectedSha := hex.EncodeToString(h.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(gotSha), []byte(expectedSha)) != 1 {
+			return SnapshotData{}, fmt.Errorf("stage-2 export checksum mismatch")
+		}
+		return parsedData, nil
+
+	case format == exportFormatTagV1 && ver == exportFormatVerV1:
+		return parseAndVerifyStage1Import(dataVal, gotSha)
+
+	default:
+		return SnapshotData{}, fmt.Errorf("unsupported export format %q v%d", format, ver)
+	}
+}
+
+func parseStrictSnapshotDataV2(dataVal JValue) (SnapshotData, error) {
+	obj, err := dataVal.RequireObject(
+		"teams",
+		"active_tokens",
+		"used_tokens",
+		"deployments",
+		"releases",
+		"yanks",
+		"freezes",
+		"advisories",
+		"open_exposures",
+		"plans",
+		"highest_accepted_day",
+		"idempotency_records",
+	)
+	if err != nil {
+		return SnapshotData{}, err
+	}
+
+	var out SnapshotData
+	out.HighestAcceptedDay, err = GetRequiredInt64(obj, "highest_accepted_day", 0, maxSafeDay)
+	if err != nil {
+		return SnapshotData{}, err
+	}
+
+	if out.Teams, out.UsedTokens, out.ActiveTokens, out.IdempotencyRecords, err = parseCommonSnapshotSections(obj); err != nil {
+		return SnapshotData{}, err
+	}
+
+	// Deployments (v2: packages carry ecosystem)
+	depsArr, err := GetRequiredArray(obj, "deployments")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Deployments = make([]Deployment, 0, len(depsArr))
+	for _, dv := range depsArr {
+		do, err := dv.RequireObject("deployment_id", "team_id", "criticality", "windows", "packages", "last_scan_day")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		did, err := GetRequiredString(do, "deployment_id")
+		if err != nil || !IsValidID(did) {
+			return SnapshotData{}, fmt.Errorf("invalid deployment_id")
+		}
+		tid, err := GetRequiredString(do, "team_id")
+		if err != nil || !IsValidID(tid) {
+			return SnapshotData{}, fmt.Errorf("invalid deployment team_id")
+		}
+		crit, err := GetRequiredInt64(do, "criticality", 1, 5)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		winsVal, err := GetRequiredArray(do, "windows")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		wins, err := parseWindowsArray(winsVal)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		pkgsVal, err := GetRequiredArray(do, "packages")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		pkgs, err := parseStrictSnapshotPackagesV2(pkgsVal)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		lsd, err := GetRequiredNullableInt64(do, "last_scan_day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.Deployments = append(out.Deployments, Deployment{
+			DeploymentID: did,
+			TeamID:       tid,
+			Criticality:  int(crit),
+			Windows:      wins,
+			Packages:     pkgs,
+			LastScanDay:  lsd,
+		})
+	}
+
+	// Releases
+	relsArr, err := GetRequiredArray(obj, "releases")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Releases = make([]Release, 0, len(relsArr))
+	for _, rv := range relsArr {
+		ro, err := rv.RequireObject("ecosystem", "package", "version", "day")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		eco, err := GetRequiredString(ro, "ecosystem")
+		if err != nil || !IsValidEcosystem(eco) {
+			return SnapshotData{}, fmt.Errorf("invalid release ecosystem")
+		}
+		pkg, err := GetRequiredString(ro, "package")
+		if err != nil || !IsValidPackageName(pkg) {
+			return SnapshotData{}, fmt.Errorf("invalid release package")
+		}
+		ver, err := GetRequiredString(ro, "version")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		if _, err := ParseEcoVersion(eco, ver); err != nil {
+			return SnapshotData{}, err
+		}
+		day, err := GetRequiredInt64(ro, "day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.Releases = append(out.Releases, Release{Ecosystem: eco, Package: pkg, Version: ver, Day: day})
+	}
+
+	// Yanks
+	yanksArr, err := GetRequiredArray(obj, "yanks")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Yanks = make([]Yank, 0, len(yanksArr))
+	for _, yv := range yanksArr {
+		yo, err := yv.RequireObject("ecosystem", "package", "version", "day")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		eco, err := GetRequiredString(yo, "ecosystem")
+		if err != nil || !IsValidEcosystem(eco) {
+			return SnapshotData{}, fmt.Errorf("invalid yank ecosystem")
+		}
+		pkg, err := GetRequiredString(yo, "package")
+		if err != nil || !IsValidPackageName(pkg) {
+			return SnapshotData{}, fmt.Errorf("invalid yank package")
+		}
+		ver, err := GetRequiredString(yo, "version")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		if _, err := ParseEcoVersion(eco, ver); err != nil {
+			return SnapshotData{}, err
+		}
+		day, err := GetRequiredInt64(yo, "day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.Yanks = append(out.Yanks, Yank{Ecosystem: eco, Package: pkg, Version: ver, Day: day})
+	}
+
+	// Freezes
+	freezesArr, err := GetRequiredArray(obj, "freezes")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Freezes = make([]Freeze, 0, len(freezesArr))
+	for _, fv := range freezesArr {
+		fo, err := fv.RequireObject("deployment_id", "from", "until", "day")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		did, err := GetRequiredString(fo, "deployment_id")
+		if err != nil || !IsValidID(did) {
+			return SnapshotData{}, fmt.Errorf("invalid freeze deployment_id")
+		}
+		day, err := GetRequiredInt64(fo, "day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		from, err := GetRequiredInt64(fo, "from", day, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		until, err := GetRequiredInt64(fo, "until", from, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.Freezes = append(out.Freezes, Freeze{DeploymentID: did, From: from, Until: until, Day: day})
+	}
+
+	// Advisories
+	advsArr, err := GetRequiredArray(obj, "advisories")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Advisories = make([]Advisory, 0, len(advsArr))
+	for _, av := range advsArr {
+		ao, err := av.RequireObject("advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		aid, err := GetRequiredString(ao, "advisory_id")
+		if err != nil || !IsValidID(aid) {
+			return SnapshotData{}, fmt.Errorf("invalid advisory_id")
+		}
+		eco, err := GetRequiredString(ao, "ecosystem")
+		if err != nil || !IsValidEcosystem(eco) {
+			return SnapshotData{}, fmt.Errorf("invalid advisory ecosystem")
+		}
+		pkg, err := GetRequiredString(ao, "package")
+		if err != nil || !IsValidPackageName(pkg) {
+			return SnapshotData{}, fmt.Errorf("invalid advisory package")
+		}
+		rangesVal, err := GetRequiredArray(ao, "ranges")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		ranges, _, err := parseRangesArray(eco, rangesVal)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		sev, err := GetRequiredInt64(ao, "severity", 0, 100)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		lik, err := GetRequiredInt64(ao, "likelihood", 0, 1000)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		pubDay, err := GetRequiredInt64(ao, "published_day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		expDay, err := GetRequiredNullableInt64(ao, "exploited_day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.Advisories = append(out.Advisories, Advisory{
+			AdvisoryID:   aid,
+			Ecosystem:    eco,
+			Package:      pkg,
+			Ranges:       ranges,
+			Severity:     int(sev),
+			Likelihood:   int(lik),
+			PublishedDay: pubDay,
+			ExploitedDay: expDay,
+		})
+	}
+
+	// OpenExposures
+	expsArr, err := GetRequiredArray(obj, "open_exposures")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.OpenExposures = make([]StoredExposure, 0, len(expsArr))
+	for _, ev := range expsArr {
+		eo, err := ev.RequireObject("deployment_id", "advisory_id", "ecosystem", "package", "version", "opened_day", "fix_by")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		did, err := GetRequiredString(eo, "deployment_id")
+		if err != nil || !IsValidID(did) {
+			return SnapshotData{}, fmt.Errorf("invalid exposure deployment_id")
+		}
+		aid, err := GetRequiredString(eo, "advisory_id")
+		if err != nil || !IsValidID(aid) {
+			return SnapshotData{}, fmt.Errorf("invalid exposure advisory_id")
+		}
+		eco, err := GetRequiredString(eo, "ecosystem")
+		if err != nil || !IsValidEcosystem(eco) {
+			return SnapshotData{}, fmt.Errorf("invalid exposure ecosystem")
+		}
+		pkg, err := GetRequiredString(eo, "package")
+		if err != nil || !IsValidPackageName(pkg) {
+			return SnapshotData{}, fmt.Errorf("invalid exposure package")
+		}
+		ver, err := GetRequiredString(eo, "version")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		if _, err := ParseEcoVersion(eco, ver); err != nil {
+			return SnapshotData{}, err
+		}
+		openedDay, err := GetRequiredInt64(eo, "opened_day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		fixBy, err := GetRequiredInt64(eo, "fix_by", 0, maxSafeDay+1000)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.OpenExposures = append(out.OpenExposures, StoredExposure{
+			DeploymentID: did,
+			AdvisoryID:   aid,
+			Ecosystem:    eco,
+			Package:      pkg,
+			Version:      ver,
+			OpenedDay:    openedDay,
+			FixBy:        fixBy,
+		})
+	}
+
+	// Plans
+	plansArr, err := GetRequiredArray(obj, "plans")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Plans = make([]Plan, 0, len(plansArr))
+	for _, pv := range plansArr {
+		po, err := pv.RequireObject("day", "slots", "upgrades")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		day, err := GetRequiredInt64(po, "day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		slots, err := GetRequiredInt64(po, "slots", 0, 1000)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		upsArr, err := GetRequiredArray(po, "upgrades")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		ups := make([]Upgrade, 0, len(upsArr))
+		for _, uv := range upsArr {
+			uo, err := uv.RequireObject("deployment_id", "ecosystem", "package", "version")
+			if err != nil {
+				return SnapshotData{}, err
+			}
+			did, err := GetRequiredString(uo, "deployment_id")
+			if err != nil || !IsValidID(did) {
+				return SnapshotData{}, fmt.Errorf("invalid upgrade deployment_id")
+			}
+			eco, err := GetRequiredString(uo, "ecosystem")
+			if err != nil || !IsValidEcosystem(eco) {
+				return SnapshotData{}, fmt.Errorf("invalid upgrade ecosystem")
+			}
+			pkg, err := GetRequiredString(uo, "package")
+			if err != nil || !IsValidPackageName(pkg) {
+				return SnapshotData{}, fmt.Errorf("invalid upgrade package")
+			}
+			ver, err := GetRequiredString(uo, "version")
+			if err != nil {
+				return SnapshotData{}, err
+			}
+			if _, err := ParseEcoVersion(eco, ver); err != nil {
+				return SnapshotData{}, err
+			}
+			ups = append(ups, Upgrade{DeploymentID: did, Ecosystem: eco, Package: pkg, Version: ver})
+		}
+		out.Plans = append(out.Plans, Plan{Day: day, Slots: int(slots), Upgrades: ups})
+	}
+
+	return out, nil
+}
+
+func parseStrictSnapshotPackagesV2(arr []JValue) ([]PackageVersion, error) {
+	seen := make(map[EcoPkg]struct{}, len(arr))
+	pkgs := make([]PackageVersion, 0, len(arr))
+	for _, elem := range arr {
+		po, err := elem.RequireObject("ecosystem", "package", "version")
+		if err != nil {
+			return nil, err
+		}
+		eco, err := GetRequiredString(po, "ecosystem")
+		if err != nil || !IsValidEcosystem(eco) {
+			return nil, fmt.Errorf("invalid package ecosystem")
+		}
+		pkg, err := GetRequiredString(po, "package")
+		if err != nil || !IsValidPackageName(pkg) {
+			return nil, fmt.Errorf("invalid package name")
+		}
+		ep := EcoPkg{Ecosystem: eco, Package: pkg}
+		if _, dup := seen[ep]; dup {
+			return nil, fmt.Errorf("duplicate package %s/%s", eco, pkg)
+		}
+		ver, err := GetRequiredString(po, "version")
+		if err != nil {
+			return nil, fmt.Errorf("invalid version")
+		}
+		if _, err := ParseEcoVersion(eco, ver); err != nil {
+			return nil, err
+		}
+		seen[ep] = struct{}{}
+		pkgs = append(pkgs, PackageVersion{Ecosystem: eco, Package: pkg, Version: ver})
+	}
+	return pkgs, nil
+}
+
+// ============================================================================
+// Stage 1 Export -> Stage 2 Import Upgrade Support
+// ============================================================================
+
+type s1PackageVersion struct {
+	Package string `json:"package"`
+	Version string `json:"version"`
+}
+
+type s1Upgrade struct {
+	DeploymentID string `json:"deployment_id"`
+	Package      string `json:"package"`
+	Version      string `json:"version"`
+}
+
+type s1Plan struct {
+	Day      int64       `json:"day"`
+	Slots    int         `json:"slots"`
+	Upgrades []s1Upgrade `json:"upgrades"`
+}
+
+func parseAndVerifyStage1Import(dataVal JValue, gotSha string) (SnapshotData, error) {
+	obj, err := dataVal.RequireObject(
+		"teams",
+		"active_tokens",
+		"used_tokens",
+		"deployments",
+		"releases",
+		"advisories",
+		"open_exposures",
+		"plans",
+		"highest_accepted_day",
+		"idempotency_records",
+	)
+	if err != nil {
+		return SnapshotData{}, err
+	}
+
+	var out SnapshotData
+	out.Yanks = []Yank{}
+	out.Freezes = []Freeze{}
+	out.HighestAcceptedDay, err = GetRequiredInt64(obj, "highest_accepted_day", 0, maxSafeDay)
+	if err != nil {
+		return SnapshotData{}, err
+	}
+
+	if out.Teams, out.UsedTokens, out.ActiveTokens, out.IdempotencyRecords, err = parseCommonSnapshotSections(obj); err != nil {
+		return SnapshotData{}, err
+	}
+
+	// Stage 1 Deployments (packages lack ecosystem)
+	depsArr, err := GetRequiredArray(obj, "deployments")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Deployments = make([]Deployment, 0, len(depsArr))
+	for _, dv := range depsArr {
+		do, err := dv.RequireObject("deployment_id", "team_id", "criticality", "windows", "packages", "last_scan_day")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		did, err := GetRequiredString(do, "deployment_id")
+		if err != nil || !IsValidID(did) {
+			return SnapshotData{}, fmt.Errorf("invalid deployment_id")
+		}
+		tid, err := GetRequiredString(do, "team_id")
+		if err != nil || !IsValidID(tid) {
+			return SnapshotData{}, fmt.Errorf("invalid deployment team_id")
+		}
+		crit, err := GetRequiredInt64(do, "criticality", 1, 5)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		winsVal, err := GetRequiredArray(do, "windows")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		wins, err := parseWindowsArray(winsVal)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		pkgsVal, err := GetRequiredArray(do, "packages")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		seenPkg := make(map[string]struct{}, len(pkgsVal))
+		pkgs := make([]PackageVersion, 0, len(pkgsVal))
+		for _, elem := range pkgsVal {
+			po, err := elem.RequireObject("package", "version")
+			if err != nil {
+				return SnapshotData{}, err
+			}
+			pkg, err := GetRequiredString(po, "package")
+			if err != nil || !IsValidPackageName(pkg) {
+				return SnapshotData{}, fmt.Errorf("invalid s1 package")
+			}
+			if _, dup := seenPkg[pkg]; dup {
+				return SnapshotData{}, fmt.Errorf("duplicate s1 package")
+			}
+			ver, err := GetRequiredString(po, "version")
+			if err != nil {
+				return SnapshotData{}, err
+			}
+			if _, err := ParseEcoVersion(EcoPlain, ver); err != nil {
+				return SnapshotData{}, err
+			}
+			seenPkg[pkg] = struct{}{}
+			pkgs = append(pkgs, PackageVersion{Ecosystem: EcoPlain, Package: pkg, Version: ver})
+		}
+		lsd, err := GetRequiredNullableInt64(do, "last_scan_day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.Deployments = append(out.Deployments, Deployment{
+			DeploymentID: did,
+			TeamID:       tid,
+			Criticality:  int(crit),
+			Windows:      wins,
+			Packages:     pkgs,
+			LastScanDay:  lsd,
+		})
+	}
+
+	// Stage 1 Releases
+	relsArr, err := GetRequiredArray(obj, "releases")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Releases = make([]Release, 0, len(relsArr))
+	for _, rv := range relsArr {
+		ro, err := rv.RequireObject("package", "version", "day")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		pkg, err := GetRequiredString(ro, "package")
+		if err != nil || !IsValidPackageName(pkg) {
+			return SnapshotData{}, fmt.Errorf("invalid release package")
+		}
+		ver, err := GetRequiredString(ro, "version")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		if _, err := ParseEcoVersion(EcoPlain, ver); err != nil {
+			return SnapshotData{}, err
+		}
+		day, err := GetRequiredInt64(ro, "day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.Releases = append(out.Releases, Release{Ecosystem: EcoPlain, Package: pkg, Version: ver, Day: day})
+	}
+
+	// Stage 1 Advisories
+	advsArr, err := GetRequiredArray(obj, "advisories")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Advisories = make([]Advisory, 0, len(advsArr))
+	for _, av := range advsArr {
+		ao, err := av.RequireObject("advisory_id", "package", "ranges", "severity", "likelihood", "published_day", "exploited_day")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		aid, err := GetRequiredString(ao, "advisory_id")
+		if err != nil || !IsValidID(aid) {
+			return SnapshotData{}, fmt.Errorf("invalid advisory_id")
+		}
+		pkg, err := GetRequiredString(ao, "package")
+		if err != nil || !IsValidPackageName(pkg) {
+			return SnapshotData{}, fmt.Errorf("invalid advisory package")
+		}
+		rangesVal, err := GetRequiredArray(ao, "ranges")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		ranges, _, err := parseRangesArray(EcoPlain, rangesVal)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		sev, err := GetRequiredInt64(ao, "severity", 0, 100)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		lik, err := GetRequiredInt64(ao, "likelihood", 0, 1000)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		pubDay, err := GetRequiredInt64(ao, "published_day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		expDay, err := GetRequiredNullableInt64(ao, "exploited_day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.Advisories = append(out.Advisories, Advisory{
+			AdvisoryID:   aid,
+			Ecosystem:    EcoPlain,
+			Package:      pkg,
+			Ranges:       ranges,
+			Severity:     int(sev),
+			Likelihood:   int(lik),
+			PublishedDay: pubDay,
+			ExploitedDay: expDay,
+		})
+	}
+
+	// Stage 1 OpenExposures
+	expsArr, err := GetRequiredArray(obj, "open_exposures")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.OpenExposures = make([]StoredExposure, 0, len(expsArr))
+	for _, ev := range expsArr {
+		eo, err := ev.RequireObject("deployment_id", "advisory_id", "package", "version", "opened_day", "fix_by")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		did, err := GetRequiredString(eo, "deployment_id")
+		if err != nil || !IsValidID(did) {
+			return SnapshotData{}, fmt.Errorf("invalid exposure deployment_id")
+		}
+		aid, err := GetRequiredString(eo, "advisory_id")
+		if err != nil || !IsValidID(aid) {
+			return SnapshotData{}, fmt.Errorf("invalid exposure advisory_id")
+		}
+		pkg, err := GetRequiredString(eo, "package")
+		if err != nil || !IsValidPackageName(pkg) {
+			return SnapshotData{}, fmt.Errorf("invalid exposure package")
+		}
+		ver, err := GetRequiredString(eo, "version")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		if _, err := ParseEcoVersion(EcoPlain, ver); err != nil {
+			return SnapshotData{}, err
+		}
+		openedDay, err := GetRequiredInt64(eo, "opened_day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		fixBy, err := GetRequiredInt64(eo, "fix_by", 0, maxSafeDay+1000)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		out.OpenExposures = append(out.OpenExposures, StoredExposure{
+			DeploymentID: did,
+			AdvisoryID:   aid,
+			Ecosystem:    EcoPlain,
+			Package:      pkg,
+			Version:      ver,
+			OpenedDay:    openedDay,
+			FixBy:        fixBy,
+		})
+	}
+
+	// Stage 1 Plans
+	plansArr, err := GetRequiredArray(obj, "plans")
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	out.Plans = make([]Plan, 0, len(plansArr))
+	s1Plans := make([]s1Plan, 0, len(plansArr))
+	for _, pv := range plansArr {
+		po, err := pv.RequireObject("day", "slots", "upgrades")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		day, err := GetRequiredInt64(po, "day", 0, maxSafeDay)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		slots, err := GetRequiredInt64(po, "slots", 0, 1000)
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		upsArr, err := GetRequiredArray(po, "upgrades")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		ups := make([]Upgrade, 0, len(upsArr))
+		s1Ups := make([]s1Upgrade, 0, len(upsArr))
+		for _, uv := range upsArr {
+			uo, err := uv.RequireObject("deployment_id", "package", "version")
+			if err != nil {
+				return SnapshotData{}, err
+			}
+			did, err := GetRequiredString(uo, "deployment_id")
+			if err != nil || !IsValidID(did) {
+				return SnapshotData{}, fmt.Errorf("invalid upgrade deployment_id")
+			}
+			pkg, err := GetRequiredString(uo, "package")
+			if err != nil || !IsValidPackageName(pkg) {
+				return SnapshotData{}, fmt.Errorf("invalid upgrade package")
+			}
+			ver, err := GetRequiredString(uo, "version")
+			if err != nil {
+				return SnapshotData{}, err
+			}
+			if _, err := ParseEcoVersion(EcoPlain, ver); err != nil {
+				return SnapshotData{}, err
+			}
+			ups = append(ups, Upgrade{DeploymentID: did, Ecosystem: EcoPlain, Package: pkg, Version: ver})
+			s1Ups = append(s1Ups, s1Upgrade{DeploymentID: did, Package: pkg, Version: ver})
+		}
+		out.Plans = append(out.Plans, Plan{Day: day, Slots: int(slots), Upgrades: ups})
+		s1Plans = append(s1Plans, s1Plan{Day: day, Slots: int(slots), Upgrades: s1Ups})
+	}
+
+	// Reconstruct Stage 1 canonical bytes to verify exact Stage 1 SHA-256 seal!
+	s1Raw, err := appendCanonicalStage1SnapshotData(out, s1Plans)
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(exportChecksumPrefV1))
+	_, _ = h.Write(s1Raw)
+	expectedSha := hex.EncodeToString(h.Sum(nil))
+	if subtle.ConstantTimeCompare([]byte(gotSha), []byte(expectedSha)) != 1 {
+		return SnapshotData{}, fmt.Errorf("stage-1 export checksum mismatch")
+	}
+
+	return out, nil
+}
+
+// appendCanonicalStage1SnapshotData reproduces stage-1/storage.go's exact byte serialization
+// so Stage 1 export documents (even after JSON pretty-printing / sort_keys) pass SHA-256 verification.
+func appendCanonicalStage1SnapshotData(data SnapshotData, s1Plans []s1Plan) ([]byte, error) {
+	activeRaw, err := json.Marshal(data.ActiveTokens)
+	if err != nil {
+		return nil, err
+	}
+	usedRaw, err := json.Marshal(data.UsedTokens)
+	if err != nil {
+		return nil, err
+	}
+	plansRaw, err := json.Marshal(s1Plans)
+	if err != nil {
+		return nil, err
+	}
+	idempRaw, err := json.Marshal(data.IdempotencyRecords)
+	if err != nil {
+		return nil, err
+	}
+
+	estSize := 512 + len(data.Teams)*32 + len(data.Deployments)*1200 +
+		len(data.Releases)*64 + len(data.Advisories)*180 + len(data.OpenExposures)*168
+	buf := make([]byte, 0, estSize)
+
+	buf = append(buf, `{"teams":[`...)
+	for i, t := range data.Teams {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"team_id":"`...)
+		buf = append(buf, t.TeamID...)
+		buf = append(buf, `"}`...)
+	}
+
+	buf = append(buf, `],"active_tokens":`...)
+	buf = append(buf, activeRaw...)
+	buf = append(buf, `,"used_tokens":`...)
+	buf = append(buf, usedRaw...)
+
+	buf = append(buf, `,"deployments":[`...)
+	for i, d := range data.Deployments {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, d.DeploymentID...)
+		buf = append(buf, `","team_id":"`...)
+		buf = append(buf, d.TeamID...)
+		buf = append(buf, `","criticality":`...)
+		buf = strconv.AppendInt(buf, int64(d.Criticality), 10)
+		buf = append(buf, `,"windows":[`...)
+		for j, w := range d.Windows {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = strconv.AppendInt(buf, int64(w), 10)
+		}
+		buf = append(buf, `],"packages":[`...)
+		for j, pv := range d.Packages {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"package":"`...)
+			buf = append(buf, pv.Package...)
+			buf = append(buf, `","version":"`...)
+			buf = append(buf, pv.Version...)
+			buf = append(buf, `"}`...)
+		}
+		buf = append(buf, `],"last_scan_day":`...)
+		if d.LastScanDay == nil {
+			buf = append(buf, "null}"...)
+		} else {
+			buf = strconv.AppendInt(buf, *d.LastScanDay, 10)
+			buf = append(buf, '}')
+		}
+	}
+
+	buf = append(buf, `],"releases":[`...)
+	for i, r := range data.Releases {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"package":"`...)
+		buf = append(buf, r.Package...)
+		buf = append(buf, `","version":"`...)
+		buf = append(buf, r.Version...)
+		buf = append(buf, `","day":`...)
+		buf = strconv.AppendInt(buf, r.Day, 10)
+		buf = append(buf, '}')
+	}
+
+	buf = append(buf, `],"advisories":[`...)
+	for i, a := range data.Advisories {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"advisory_id":"`...)
+		buf = append(buf, a.AdvisoryID...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, a.Package...)
+		buf = append(buf, `","ranges":[`...)
+		for j, rng := range a.Ranges {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"introduced":`...)
+			if rng.Introduced == nil {
+				buf = append(buf, "null"...)
+			} else {
+				buf = append(buf, '"')
+				buf = append(buf, *rng.Introduced...)
+				buf = append(buf, '"')
+			}
+			buf = append(buf, `,"fixed":`...)
+			if rng.Fixed == nil {
+				buf = append(buf, "null}"...)
+			} else {
+				buf = append(buf, '"')
+				buf = append(buf, *rng.Fixed...)
+				buf = append(buf, `"}`...)
+			}
+		}
+		buf = append(buf, `],"severity":`...)
+		buf = strconv.AppendInt(buf, int64(a.Severity), 10)
+		buf = append(buf, `,"likelihood":`...)
+		buf = strconv.AppendInt(buf, int64(a.Likelihood), 10)
+		buf = append(buf, `,"published_day":`...)
+		buf = strconv.AppendInt(buf, a.PublishedDay, 10)
+		buf = append(buf, `,"exploited_day":`...)
+		if a.ExploitedDay == nil {
+			buf = append(buf, "null}"...)
+		} else {
+			buf = strconv.AppendInt(buf, *a.ExploitedDay, 10)
+			buf = append(buf, '}')
+		}
+	}
+
+	buf = append(buf, `],"open_exposures":[`...)
+	for i, e := range data.OpenExposures {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, e.DeploymentID...)
+		buf = append(buf, `","advisory_id":"`...)
+		buf = append(buf, e.AdvisoryID...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, e.Package...)
+		buf = append(buf, `","version":"`...)
+		buf = append(buf, e.Version...)
+		buf = append(buf, `","opened_day":`...)
+		buf = strconv.AppendInt(buf, e.OpenedDay, 10)
+		buf = append(buf, `,"fix_by":`...)
+		buf = strconv.AppendInt(buf, e.FixBy, 10)
+		buf = append(buf, '}')
+	}
+
+	buf = append(buf, `],"plans":`...)
+	buf = append(buf, plansRaw...)
+	buf = append(buf, `,"highest_accepted_day":`...)
+	buf = strconv.AppendInt(buf, data.HighestAcceptedDay, 10)
+	buf = append(buf, `,"idempotency_records":`...)
+	buf = append(buf, idempRaw...)
+	buf = append(buf, '}')
+
+	return buf, nil
+}
+
+func parseCommonSnapshotSections(obj map[string]JValue) ([]Team, []string, []ActiveTokenEntry, []IdempotencyRecord, error) {
+	teamsArr, err := GetRequiredArray(obj, "teams")
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	teams := make([]Team, 0, len(teamsArr))
+	for _, tv := range teamsArr {
+		to, err := tv.RequireObject("team_id")
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		tid, err := GetRequiredString(to, "team_id")
+		if err != nil || !IsValidID(tid) {
+			return nil, nil, nil, nil, fmt.Errorf("invalid team_id in snapshot")
+		}
+		teams = append(teams, Team{TeamID: tid})
+	}
+
+	usedArr, err := GetRequiredArray(obj, "used_tokens")
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	usedTokens := make([]string, 0, len(usedArr))
+	for _, uv := range usedArr {
+		if uv.Kind != JString || uv.Str == "" {
+			return nil, nil, nil, nil, fmt.Errorf("invalid token in used_tokens")
+		}
+		usedTokens = append(usedTokens, uv.Str)
+	}
+
+	actArr, err := GetRequiredArray(obj, "active_tokens")
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	activeTokens := make([]ActiveTokenEntry, 0, len(actArr))
+	for _, av := range actArr {
+		ao, err := av.RequireObject("token", "kind", "team_id")
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		tok, err := GetRequiredString(ao, "token")
+		if err != nil || tok == "" {
+			return nil, nil, nil, nil, fmt.Errorf("invalid active token")
+		}
+		kindStr, err := GetRequiredString(ao, "kind")
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		tid, hasTid, err := GetOptionalString(ao, "team_id")
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		kind := CallerKind(kindStr)
+		switch kind {
+		case CallerFeed, CallerScanner, CallerOps:
+			if hasTid && tid != "" {
+				return nil, nil, nil, nil, fmt.Errorf("unexpected team_id for role token")
+			}
+		case CallerTeam:
+			if !hasTid || !IsValidID(tid) {
+				return nil, nil, nil, nil, fmt.Errorf("invalid team_id for team token")
+			}
+		default:
+			return nil, nil, nil, nil, fmt.Errorf("invalid caller kind %q", kindStr)
+		}
+		activeTokens = append(activeTokens, ActiveTokenEntry{
+			Token:  tok,
+			Kind:   kind,
+			TeamID: tid,
+		})
+	}
+
+	idempArr, err := GetRequiredArray(obj, "idempotency_records")
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	idemp := make([]IdempotencyRecord, 0, len(idempArr))
+	for _, iv := range idempArr {
+		ioObj, err := iv.RequireObject("caller_scope", "key", "method", "path", "canonical_body", "status", "response_body")
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		cs, err := GetRequiredString(ioObj, "caller_scope")
+		if err != nil || cs == "" {
+			return nil, nil, nil, nil, fmt.Errorf("invalid caller_scope")
+		}
+		k, err := GetRequiredString(ioObj, "key")
+		if err != nil || k == "" {
+			return nil, nil, nil, nil, fmt.Errorf("invalid idempotency key")
+		}
+		m, err := GetRequiredString(ioObj, "method")
+		if err != nil || m == "" {
+			return nil, nil, nil, nil, fmt.Errorf("invalid method")
+		}
+		pth, err := GetRequiredString(ioObj, "path")
+		if err != nil || pth == "" {
+			return nil, nil, nil, nil, fmt.Errorf("invalid path")
+		}
+		cb, err := GetRequiredString(ioObj, "canonical_body")
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		st, err := GetRequiredInt64(ioObj, "status", 100, 599)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		rb, err := GetRequiredString(ioObj, "response_body")
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		idemp = append(idemp, IdempotencyRecord{
+			CallerScope:   cs,
+			Key:           k,
+			Method:        m,
+			Path:          pth,
+			CanonicalBody: cb,
+			Status:        int(st),
+			ResponseBody:  rb,
+		})
+	}
+
+	return teams, usedTokens, activeTokens, idemp, nil
+}
