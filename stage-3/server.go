@@ -1387,15 +1387,6 @@ func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request, raw
 			return errOutcome(http.StatusForbidden, "forbidden", "caller may not read deployments")
 		}
 
-		q, err := parseStrictQuery(r.URL.RawQuery)
-		if err != nil {
-			return errOutcome(http.StatusUnprocessableEntity, "validation_failed", err.Error())
-		}
-		asOfDay, hasAsOf, err := parseAsOfParam(q, s.store.state.minAsOfDay, s.store.state.highestAcceptedDay)
-		if err != nil {
-			return errOutcome(http.StatusUnprocessableEntity, "validation_failed", err.Error())
-		}
-
 		depID, okID := decodePathID(rawDepSeg)
 		if !okID {
 			return errOutcome(http.StatusNotFound, "not_found", "unknown deployment_id")
@@ -1403,6 +1394,15 @@ func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request, raw
 		dep, exists := s.store.state.deployments[depID]
 		if !exists || (caller.Kind == CallerTeam && dep.TeamID != caller.TeamID) {
 			return errOutcome(http.StatusNotFound, "not_found", "unknown deployment_id")
+		}
+
+		q, err := parseStrictQuery(r.URL.RawQuery)
+		if err != nil {
+			return errOutcome(http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		}
+		asOfDay, hasAsOf, err := parseAsOfParam(q, s.store.state.minAsOfDay, s.store.state.highestAcceptedDay)
+		if err != nil {
+			return errOutcome(http.StatusUnprocessableEntity, "validation_failed", err.Error())
 		}
 
 		var depView Deployment
@@ -1621,19 +1621,35 @@ func (s *Server) handleGetExposures(w http.ResponseWriter, r *http.Request) {
 			hasFilterDep = true
 		}
 
-		var views []ExposureView
+		type expMatch struct {
+			depID     string
+			advID     string
+			openedDay int64
+			fixBy     int64
+			curVer    string
+		}
+
+		capHint := len(s.store.state.openExposures)
+		if hasAsOf {
+			capHint += len(s.store.state.closedSpans)
+		}
+		if hasFilterDep && capHint > 128 {
+			capHint = 128
+		}
+		matches := make([]expMatch, 0, capHint)
+
 		if !hasAsOf {
-			currDay := s.store.state.highestAcceptedDay
-			views = make([]ExposureView, 0, len(s.store.state.openExposures))
 			for _, exp := range s.store.state.openExposures {
-				if hasFilterDep && exp.DeploymentID != filterDepID {
-					continue
+				if hasFilterDep {
+					if exp.DeploymentID != filterDepID {
+						continue
+					}
+				} else if caller.Kind == CallerTeam {
+					if s.store.state.deployments[exp.DeploymentID].TeamID != caller.TeamID {
+						continue
+					}
 				}
 				if hasEcoFilter && exp.Ecosystem != filterEco {
-					continue
-				}
-				dep := s.store.state.deployments[exp.DeploymentID]
-				if caller.Kind == CallerTeam && dep.TeamID != caller.TeamID {
 					continue
 				}
 				if hasAfter {
@@ -1641,60 +1657,107 @@ func (s *Server) handleGetExposures(w http.ResponseWriter, r *http.Request) {
 						continue
 					}
 				}
-				via := []string{}
-				if sc := s.store.state.depCurrentScan[exp.DeploymentID]; sc != nil {
-					sc.ensureIndexed(s.store.state.releasesByCanon)
-					if v, okVia := sc.viaByPkg[EcoPkg{Ecosystem: exp.Ecosystem, Package: exp.Package}]; okVia {
-						via = v
-					}
-				}
-				adv := s.store.state.advisories[exp.AdvisoryID]
-				views = append(views, ExposureView{
-					DeploymentID: exp.DeploymentID,
-					AdvisoryID:   exp.AdvisoryID,
-					Ecosystem:    exp.Ecosystem,
-					Package:      exp.Package,
-					Version:      exp.Version,
-					Via:          via,
-					OpenedDay:    exp.OpenedDay,
-					FixBy:        exp.FixBy,
-					Exploited:    adv.ExploitedDay != nil,
-					Overdue:      currDay > exp.FixBy,
+				matches = append(matches, expMatch{
+					depID:     exp.DeploymentID,
+					advID:     exp.AdvisoryID,
+					openedDay: exp.OpenedDay,
+					fixBy:     exp.FixBy,
+					curVer:    exp.Version,
 				})
 			}
 		} else {
-			views = make([]ExposureView, 0, 128)
-			scanCache := make(map[string]*DepScanAtDay, 32)
-			spans := s.store.state.exposureSpans
-			for i := range spans {
-				sp := &spans[i]
-				if !sp.IsOpenAt(asOfDay) {
-					continue
-				}
-				if hasFilterDep && sp.DeploymentID != filterDepID {
-					continue
-				}
-				if hasEcoFilter && sp.Ecosystem != filterEco {
-					continue
-				}
-				dep := s.store.state.deployments[sp.DeploymentID]
-				if caller.Kind == CallerTeam && dep.TeamID != caller.TeamID {
-					continue
-				}
-				if hasAfter {
-					if sp.DeploymentID < afterDep || (sp.DeploymentID == afterDep && sp.AdvisoryID <= afterAdv) {
-						continue
+			addHistMatch := func(depID, advID, eco string, openedDay, fixBy int64) {
+				if hasFilterDep {
+					if depID != filterDepID {
+						return
+					}
+				} else if caller.Kind == CallerTeam {
+					if s.store.state.deployments[depID].TeamID != caller.TeamID {
+						return
 					}
 				}
-				sc, cached := scanCache[sp.DeploymentID]
+				if hasEcoFilter && eco != filterEco {
+					return
+				}
+				if hasAfter {
+					if depID < afterDep || (depID == afterDep && advID <= afterAdv) {
+						return
+					}
+				}
+				matches = append(matches, expMatch{
+					depID:     depID,
+					advID:     advID,
+					openedDay: openedDay,
+					fixBy:     fixBy,
+				})
+			}
+
+			closedSpans := s.store.state.closedSpans
+			for i := range closedSpans {
+				cs := &closedSpans[i]
+				if cs.StartDay <= asOfDay && asOfDay < cs.EndDay {
+					adv := s.store.state.advisories[cs.AdvisoryID]
+					addHistMatch(cs.DeploymentID, cs.AdvisoryID, adv.Ecosystem, cs.OpenedDay, cs.FixBy)
+				}
+			}
+			for _, exp := range s.store.state.openExposures {
+				if exp.startDay <= asOfDay {
+					addHistMatch(exp.DeploymentID, exp.AdvisoryID, exp.Ecosystem, exp.OpenedDay, exp.FixBy)
+				}
+			}
+		}
+
+		slices.SortFunc(matches, func(a, b expMatch) int {
+			if c := cmp.Compare(a.depID, b.depID); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.advID, b.advID)
+		})
+
+		hasMore := false
+		if len(matches) > limit {
+			matches = matches[:limit]
+			hasMore = true
+		}
+
+		views := make([]ExposureView, len(matches))
+		if !hasAsOf {
+			currDay := s.store.state.highestAcceptedDay
+			for i, m := range matches {
+				adv := s.store.state.advisories[m.advID]
+				via := []string{}
+				if sc := s.store.state.depCurrentScan[m.depID]; sc != nil {
+					sc.ensureIndexed(s.store.state.releasesByCanon)
+					if v, okVia := sc.viaByPkg[EcoPkg{Ecosystem: adv.Ecosystem, Package: adv.Package}]; okVia {
+						via = v
+					}
+				}
+				views[i] = ExposureView{
+					DeploymentID: m.depID,
+					AdvisoryID:   m.advID,
+					Ecosystem:    adv.Ecosystem,
+					Package:      adv.Package,
+					Version:      m.curVer,
+					Via:          via,
+					OpenedDay:    m.openedDay,
+					FixBy:        m.fixBy,
+					Exploited:    adv.ExploitedDay != nil,
+					Overdue:      currDay > m.fixBy,
+				}
+			}
+		} else {
+			scanCache := make(map[string]*DepScanAtDay, 16)
+			for i, m := range matches {
+				adv := s.store.state.advisories[m.advID]
+				sc, cached := scanCache[m.depID]
 				if !cached {
-					sc = s.store.state.scanAsOfLocked(sp.DeploymentID, asOfDay)
+					sc = s.store.state.scanAsOfLocked(m.depID, asOfDay)
 					if sc != nil {
 						sc.ensureIndexed(s.store.state.releasesByCanon)
 					}
-					scanCache[sp.DeploymentID] = sc
+					scanCache[m.depID] = sc
 				}
-				ep := EcoPkg{Ecosystem: sp.Ecosystem, Package: sp.Package}
+				ep := EcoPkg{Ecosystem: adv.Ecosystem, Package: adv.Package}
 				ver := ""
 				via := []string{}
 				if sc != nil {
@@ -1703,33 +1766,19 @@ func (s *Server) handleGetExposures(w http.ResponseWriter, r *http.Request) {
 						via = v
 					}
 				}
-				adv := s.store.state.advisories[sp.AdvisoryID]
-				views = append(views, ExposureView{
-					DeploymentID: sp.DeploymentID,
-					AdvisoryID:   sp.AdvisoryID,
-					Ecosystem:    sp.Ecosystem,
-					Package:      sp.Package,
+				views[i] = ExposureView{
+					DeploymentID: m.depID,
+					AdvisoryID:   m.advID,
+					Ecosystem:    adv.Ecosystem,
+					Package:      adv.Package,
 					Version:      ver,
 					Via:          via,
-					OpenedDay:    sp.OpenedDay,
-					FixBy:        sp.FixBy,
+					OpenedDay:    m.openedDay,
+					FixBy:        m.fixBy,
 					Exploited:    adv.ExploitedDay != nil && *adv.ExploitedDay <= asOfDay,
-					Overdue:      asOfDay > sp.FixBy,
-				})
+					Overdue:      asOfDay > m.fixBy,
+				}
 			}
-		}
-
-		slices.SortFunc(views, func(a, b ExposureView) int {
-			if c := cmp.Compare(a.DeploymentID, b.DeploymentID); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.AdvisoryID, b.AdvisoryID)
-		})
-
-		hasMore := false
-		if len(views) > limit {
-			views = views[:limit]
-			hasMore = true
 		}
 
 		respBytes, _ := json.Marshal(struct {
@@ -1891,21 +1940,35 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 					critByDep[id] = cfg.Criticality
 				}
 			}
-			spans := s.store.state.exposureSpans
-			for i := range spans {
-				sp := &spans[i]
-				if !sp.IsOpenAt(targetDay) {
+			closedSpans := s.store.state.closedSpans
+			for i := range closedSpans {
+				cs := &closedSpans[i]
+				if cs.StartDay > targetDay || targetDay >= cs.EndDay {
 					continue
 				}
 				openCount++
-				adv := s.store.state.advisories[sp.AdvisoryID]
-				if targetDay > sp.FixBy {
+				adv := s.store.state.advisories[cs.AdvisoryID]
+				if targetDay > cs.FixBy {
 					overdueCount++
 				}
 				if adv.ExploitedDay != nil && *adv.ExploitedDay <= targetDay {
 					exploitedOpenCount++
 				}
-				totalRisk += ComputeExposureWeight(critByDep[sp.DeploymentID], adv.Severity, adv.ExploitedDay, sp.FixBy, targetDay)
+				totalRisk += ComputeExposureWeight(critByDep[cs.DeploymentID], adv.Severity, adv.ExploitedDay, cs.FixBy, targetDay)
+			}
+			for _, exp := range s.store.state.openExposures {
+				if exp.startDay > targetDay {
+					continue
+				}
+				openCount++
+				adv := s.store.state.advisories[exp.AdvisoryID]
+				if targetDay > exp.FixBy {
+					overdueCount++
+				}
+				if adv.ExploitedDay != nil && *adv.ExploitedDay <= targetDay {
+					exploitedOpenCount++
+				}
+				totalRisk += ComputeExposureWeight(critByDep[exp.DeploymentID], adv.Severity, adv.ExploitedDay, exp.FixBy, targetDay)
 			}
 		}
 

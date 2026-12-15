@@ -83,6 +83,7 @@ func (scan *DepScanAtDay) ensureIndexed(releasesByCanon map[relCanonKey]ParsedRe
 	scan.idxOnce.Do(func() {
 		n := len(scan.Packages)
 		verMap := make(map[EcoPkg]string, n)
+		parsedMap := make(map[EcoPkg]PlannerRunningPackage, n)
 		viaMap := make(map[EcoPkg][]string, n)
 
 		// scan.Packages is sorted by (Ecosystem, Package), so each ecosystem is a
@@ -98,15 +99,20 @@ func (scan *DepScanAtDay) ensureIndexed(releasesByCanon map[relCanonKey]ParsedRe
 			m := len(sub)
 
 			idxByName := make(map[string]int, m)
+			parsedSub := make([]Version, m)
 			for u := 0; u < m; u++ {
 				idxByName[sub[u].Package] = u
+				pv, err := ParseEcoVersion(eco, sub[u].Version)
+				if err == nil {
+					parsedSub[u] = pv
+				}
 			}
 
 			adj := make([][]int, m)
 			inDeg := make([]int, m)
 			for u := 0; u < m; u++ {
-				pv, err := ParseEcoVersion(eco, sub[u].Version)
-				if err != nil {
+				pv := parsedSub[u]
+				if pv.Raw == "" {
 					continue
 				}
 				pr, ok := releasesByCanon[relCanonKey{
@@ -156,6 +162,12 @@ func (scan *DepScanAtDay) ensureIndexed(releasesByCanon map[relCanonKey]ParsedRe
 			for u := 0; u < m; u++ {
 				ep := EcoPkg{Ecosystem: eco, Package: sub[u].Package}
 				verMap[ep] = sub[u].Version
+				parsedMap[ep] = PlannerRunningPackage{
+					Ecosystem:     eco,
+					Package:       sub[u].Package,
+					Version:       sub[u].Version,
+					ParsedVersion: parsedSub[u],
+				}
 				if viaLists[u] == nil {
 					viaMap[ep] = []string{}
 				} else {
@@ -167,6 +179,7 @@ func (scan *DepScanAtDay) ensureIndexed(releasesByCanon map[relCanonKey]ParsedRe
 		}
 
 		scan.verByPkg = verMap
+		scan.parsedByPkg = parsedMap
 		scan.viaByPkg = viaMap
 	})
 }
@@ -194,8 +207,7 @@ type StoreState struct {
 	advisories      map[string]*AdvisoryEntry
 	advisoriesByPkg map[EcoPkg][]*AdvisoryEntry
 	openExposures   map[expKey]*StoredExposure
-	exposureSpans   []ExposureSpan
-	activeSpanIdx   map[expKey]int
+	closedSpans     []ClosedExposureSpan
 	plansByDay      map[int64]Plan
 	idempotency     map[idempKey]IdempotencyRecord
 }
@@ -218,8 +230,7 @@ func newEmptyState() *StoreState {
 		advisories:      make(map[string]*AdvisoryEntry),
 		advisoriesByPkg: make(map[EcoPkg][]*AdvisoryEntry),
 		openExposures:   make(map[expKey]*StoredExposure),
-		exposureSpans:   make([]ExposureSpan, 0),
-		activeSpanIdx:   make(map[expKey]int),
+		closedSpans:     make([]ClosedExposureSpan, 0),
 		plansByDay:      make(map[int64]Plan),
 		idempotency:     make(map[idempKey]IdempotencyRecord),
 	}
@@ -243,42 +254,19 @@ func (st *StoreState) isDeploymentFrozen(depID string, day int64) bool {
 	return false
 }
 
-func (st *StoreState) openSpanLocked(ek expKey, depID, advID, eco, pkg string, startDay, openedDay, fixBy int64) {
-	idx := len(st.exposureSpans)
-	st.exposureSpans = append(st.exposureSpans, ExposureSpan{
-		DeploymentID: depID,
-		AdvisoryID:   advID,
-		Ecosystem:    eco,
-		Package:      pkg,
-		StartDay:     startDay,
-		EndDay:       nil,
-		OpenedDay:    openedDay,
-		FixBy:        fixBy,
-	})
-	st.activeSpanIdx[ek] = idx
-}
-
-func (st *StoreState) closeSpanLocked(ek expKey, closeDay int64) {
-	idx, ok := st.activeSpanIdx[ek]
-	if !ok {
-		return
-	}
-	delete(st.activeSpanIdx, ek)
-	if st.exposureSpans[idx].StartDay == closeDay {
+func (st *StoreState) recordClosedSpanLocked(exp *StoredExposure, closeDay int64) {
+	if exp.startDay >= closeDay {
 		// Opened and closed on the exact same day -> never stood open at end-of-day.
-		lastIdx := len(st.exposureSpans) - 1
-		if idx != lastIdx {
-			lastSp := st.exposureSpans[lastIdx]
-			st.exposureSpans[idx] = lastSp
-			if lastSp.EndDay == nil {
-				st.activeSpanIdx[expKey{depID: lastSp.DeploymentID, advID: lastSp.AdvisoryID}] = idx
-			}
-		}
-		st.exposureSpans = st.exposureSpans[:lastIdx]
 		return
 	}
-	d := closeDay
-	st.exposureSpans[idx].EndDay = &d
+	st.closedSpans = append(st.closedSpans, ClosedExposureSpan{
+		DeploymentID: exp.DeploymentID,
+		AdvisoryID:   exp.AdvisoryID,
+		StartDay:     exp.startDay,
+		EndDay:       closeDay,
+		OpenedDay:    exp.OpenedDay,
+		FixBy:        exp.FixBy,
+	})
 }
 
 func (st *StoreState) configAsOfLocked(depID string, day int64) (DepConfigAtDay, bool) {
@@ -536,6 +524,7 @@ func buildStateFromSnapshot(data SnapshotData, generation uint64, walSeq uint64)
 				scans = append(scans, newDepScanAtDay(sc.Day, sorted))
 			}
 			curSc := newDepScanAtDay(*dep.LastScanDay, dep.Packages)
+			curSc.ensureIndexed(st.releasesByCanon)
 			scans = append(scans, curSc)
 			st.depCurrentScan[dh.DeploymentID] = curSc
 			st.depScanHist[dh.DeploymentID] = scans
@@ -617,19 +606,22 @@ func buildStateFromSnapshot(data SnapshotData, generation uint64, walSeq uint64)
 			return nil, fmt.Errorf("duplicate open exposure %v", ek)
 		}
 		eCopy := exp
+		eCopy.startDay = exp.OpenedDay
+		if data.MinAsOfDay > eCopy.startDay {
+			eCopy.startDay = data.MinAsOfDay
+		}
 		st.openExposures[ek] = &eCopy
 	}
 
-	// Reconstruct complete ExposureSpans from ClosedSpans + active OpenExposures!
-	st.exposureSpans = make([]ExposureSpan, 0, len(data.ClosedSpans)+len(data.OpenExposures))
-	spansByPair := make(map[expKey][]ExposureSpan)
+	// Validate and load ClosedSpans (disjoint from active OpenExposures and from each other).
+	st.closedSpans = make([]ClosedExposureSpan, 0, len(data.ClosedSpans))
+	closedByPair := make(map[expKey][]ClosedExposureSpan, len(data.ClosedSpans))
 
 	for _, cs := range data.ClosedSpans {
 		if _, ok := st.deployments[cs.DeploymentID]; !ok {
 			return nil, fmt.Errorf("closed_span references unknown deployment %q", cs.DeploymentID)
 		}
-		adv, ok := st.advisories[cs.AdvisoryID]
-		if !ok {
+		if _, ok := st.advisories[cs.AdvisoryID]; !ok {
 			return nil, fmt.Errorf("closed_span references unknown advisory %q", cs.AdvisoryID)
 		}
 		if cs.StartDay < 0 || cs.EndDay <= cs.StartDay || cs.EndDay > data.HighestAcceptedDay {
@@ -638,43 +630,25 @@ func buildStateFromSnapshot(data SnapshotData, generation uint64, walSeq uint64)
 		if cs.OpenedDay < 0 || cs.OpenedDay > cs.StartDay {
 			return nil, fmt.Errorf("closed_span opened_day %d > start_day %d", cs.OpenedDay, cs.StartDay)
 		}
-		ed := cs.EndDay
-		sp := ExposureSpan{
-			DeploymentID: cs.DeploymentID,
-			AdvisoryID:   cs.AdvisoryID,
-			Ecosystem:    adv.Ecosystem,
-			Package:      adv.Package,
-			StartDay:     cs.StartDay,
-			EndDay:       &ed,
-			OpenedDay:    cs.OpenedDay,
-			FixBy:        cs.FixBy,
-		}
-		st.exposureSpans = append(st.exposureSpans, sp)
+		st.closedSpans = append(st.closedSpans, cs)
 		ek := expKey{depID: cs.DeploymentID, advID: cs.AdvisoryID}
-		spansByPair[ek] = append(spansByPair[ek], sp)
+		closedByPair[ek] = append(closedByPair[ek], cs)
 	}
 
-	for _, exp := range data.OpenExposures {
-		startDay := exp.OpenedDay
-		if data.MinAsOfDay > startDay {
-			startDay = data.MinAsOfDay
-		}
-		ek := expKey{depID: exp.DeploymentID, advID: exp.AdvisoryID}
-		st.openSpanLocked(ek, exp.DeploymentID, exp.AdvisoryID, exp.Ecosystem, exp.Package, startDay, exp.OpenedDay, exp.FixBy)
-		if len(spansByPair[ek]) > 0 {
-			spansByPair[ek] = append(spansByPair[ek], st.exposureSpans[len(st.exposureSpans)-1])
-		}
-	}
-
-	for ek, list := range spansByPair {
+	for ek, list := range closedByPair {
 		if len(list) > 1 {
-			slices.SortFunc(list, func(a, b ExposureSpan) int {
+			slices.SortFunc(list, func(a, b ClosedExposureSpan) int {
 				return cmp.Compare(a.StartDay, b.StartDay)
 			})
 			for i := 1; i < len(list); i++ {
-				if list[i-1].EndDay == nil || *list[i-1].EndDay > list[i].StartDay {
-					return nil, fmt.Errorf("overlapping exposure_spans for %v", ek)
+				if list[i-1].EndDay > list[i].StartDay {
+					return nil, fmt.Errorf("overlapping closed_spans for %v", ek)
 				}
+			}
+		}
+		if openExp, isOpen := st.openExposures[ek]; isOpen {
+			if list[len(list)-1].EndDay > openExp.startDay {
+				return nil, fmt.Errorf("closed_span overlaps active open_exposure for %v", ek)
 			}
 		}
 	}
@@ -821,24 +795,8 @@ func (st *StoreState) toSnapshotData() SnapshotData {
 		openExposures[i] = *p
 	}
 
-	closedCount := len(st.exposureSpans) - len(st.activeSpanIdx)
-	if closedCount < 0 {
-		closedCount = 0
-	}
-	closedSpans := make([]ClosedExposureSpan, 0, closedCount)
-	for i := range st.exposureSpans {
-		sp := &st.exposureSpans[i]
-		if sp.EndDay != nil {
-			closedSpans = append(closedSpans, ClosedExposureSpan{
-				DeploymentID: sp.DeploymentID,
-				AdvisoryID:   sp.AdvisoryID,
-				StartDay:     sp.StartDay,
-				EndDay:       *sp.EndDay,
-				OpenedDay:    sp.OpenedDay,
-				FixBy:        sp.FixBy,
-			})
-		}
-	}
+	closedSpans := make([]ClosedExposureSpan, len(st.closedSpans))
+	copy(closedSpans, st.closedSpans)
 	if len(closedSpans) > 1 {
 		slices.SortFunc(closedSpans, func(a, b ClosedExposureSpan) int {
 			if c := cmp.Compare(a.DeploymentID, b.DeploymentID); c != 0 {
@@ -1001,8 +959,8 @@ func (st *StoreState) applyWalEntry(e WalEntry) error {
 						Version:      pv.Version,
 						OpenedDay:    adv.PublishedDay,
 						FixBy:        fixBy,
+						startDay:     adv.PublishedDay,
 					}
-					st.openSpanLocked(ek, dep.DeploymentID, adv.AdvisoryID, adv.Ecosystem, adv.Package, adv.PublishedDay, adv.PublishedDay, fixBy)
 				}
 				break
 			}
@@ -1062,7 +1020,7 @@ func (st *StoreState) applyWalEntry(e WalEntry) error {
 				exp.Version = newPkgRaw[ep]
 			} else {
 				delete(st.openExposures, ek)
-				st.closeSpanLocked(ek, scanDay)
+				st.recordClosedSpanLocked(exp, scanDay)
 			}
 		}
 
@@ -1084,8 +1042,8 @@ func (st *StoreState) applyWalEntry(e WalEntry) error {
 						Version:      rawVer,
 						OpenedDay:    scanDay,
 						FixBy:        fixBy,
+						startDay:     scanDay,
 					}
-					st.openSpanLocked(ek, dep.DeploymentID, adv.AdvisoryID, ep.Ecosystem, ep.Package, scanDay, scanDay, fixBy)
 				}
 			}
 		}
@@ -1227,89 +1185,55 @@ func (s *Store) flushStagedWal(ticket *walTicket) error {
 	return nil
 }
 
-// buildPlanInputLocked creates a deep read-only snapshot for Stage 3 ComputePlan.
+// buildPlanInputLocked creates a read-only snapshot for Stage 3 ComputePlan under s.mu.Lock().
 func (s *Store) buildPlanInputLocked(day int64, slots int) PlanInput {
 	deps := make(map[string]PlannerDeployment, len(s.state.deployments))
 	for id, d := range s.state.deployments {
-		pkgMap := make(map[EcoPkg]PlannerRunningPackage, len(d.Packages))
-		for _, pv := range d.Packages {
-			parsedV, _ := ParseEcoVersion(pv.Ecosystem, pv.Version)
-			ep := EcoPkg{Ecosystem: pv.Ecosystem, Package: pv.Package}
-			pkgMap[ep] = PlannerRunningPackage{
-				Ecosystem:     pv.Ecosystem,
-				Package:       pv.Package,
-				Version:       pv.Version,
-				ParsedVersion: parsedV,
-			}
-		}
-		wins := make([]int, len(d.Windows))
-		copy(wins, d.Windows)
-		frzSrc := s.state.freezesByDep[id]
-		frzs := make([]Freeze, len(frzSrc))
-		copy(frzs, frzSrc)
-		var lsd *int64
-		if d.LastScanDay != nil {
-			v := *d.LastScanDay
-			lsd = &v
+		var pkgMap map[EcoPkg]PlannerRunningPackage
+		if sc := s.state.depCurrentScan[id]; sc != nil {
+			sc.ensureIndexed(s.state.releasesByCanon)
+			pkgMap = sc.parsedByPkg
+		} else {
+			pkgMap = make(map[EcoPkg]PlannerRunningPackage)
 		}
 		deps[id] = PlannerDeployment{
 			DeploymentID: d.DeploymentID,
 			TeamID:       d.TeamID,
 			Criticality:  d.Criticality,
-			Windows:      wins,
-			Freezes:      frzs,
+			Windows:      d.Windows,
+			Freezes:      s.state.freezesByDep[id],
 			Packages:     pkgMap,
-			LastScanDay:  lsd,
+			LastScanDay:  d.LastScanDay,
 		}
 	}
 
 	advs := make(map[string]PlannerAdvisory, len(s.state.advisories))
 	advsByPkg := make(map[EcoPkg][]PlannerAdvisory, len(s.state.advisoriesByPkg))
 	for id, ae := range s.state.advisories {
-		prs := make([]ParsedRange, len(ae.ParsedRanges))
-		copy(prs, ae.ParsedRanges)
-		var expDay *int64
-		if ae.ExploitedDay != nil {
-			v := *ae.ExploitedDay
-			expDay = &v
-		}
 		pa := PlannerAdvisory{
 			AdvisoryID:   ae.AdvisoryID,
 			Ecosystem:    ae.Ecosystem,
 			Package:      ae.Package,
-			ParsedRanges: prs,
+			ParsedRanges: ae.ParsedRanges,
 			Severity:     ae.Severity,
 			Likelihood:   ae.Likelihood,
 			PublishedDay: ae.PublishedDay,
-			ExploitedDay: expDay,
+			ExploitedDay: ae.ExploitedDay,
 		}
 		advs[id] = pa
 		ep := EcoPkg{Ecosystem: ae.Ecosystem, Package: ae.Package}
 		advsByPkg[ep] = append(advsByPkg[ep], pa)
 	}
 
-	rels := make(map[EcoPkg][]ParsedRelease, len(s.state.releasesByPkg))
-	for ep, list := range s.state.releasesByPkg {
-		cp := make([]ParsedRelease, len(list))
-		copy(cp, list)
-		rels[ep] = cp
-	}
-
-	relsByCanon := make(map[relCanonKey]ParsedRelease, len(s.state.releasesByCanon))
-	for rk, pr := range s.state.releasesByCanon {
-		relsByCanon[rk] = pr
-	}
-
 	exps := make([]PlannerExposure, 0, len(s.state.openExposures))
 	for _, e := range s.state.openExposures {
 		var pv Version
 		if dep, ok := deps[e.DeploymentID]; ok {
-			if rp, okPkg := dep.Packages[EcoPkg{Ecosystem: e.Ecosystem, Package: e.Package}]; okPkg && rp.Version == e.Version {
+			if rp, okPkg := dep.Packages[EcoPkg{Ecosystem: e.Ecosystem, Package: e.Package}]; okPkg {
 				pv = rp.ParsedVersion
-			} else {
-				pv, _ = ParseEcoVersion(e.Ecosystem, e.Version)
 			}
-		} else {
+		}
+		if pv.Raw == "" {
 			pv, _ = ParseEcoVersion(e.Ecosystem, e.Version)
 		}
 		exps = append(exps, PlannerExposure{
@@ -1330,8 +1254,8 @@ func (s *Store) buildPlanInputLocked(day int64, slots int) PlanInput {
 		Deployments:     deps,
 		Advisories:      advs,
 		AdvisoriesByP:   advsByPkg,
-		Releases:        rels,
-		ReleasesByCanon: relsByCanon,
+		Releases:        s.state.releasesByPkg,
+		ReleasesByCanon: s.state.releasesByCanon,
 		OpenExposures:   exps,
 	}
 }

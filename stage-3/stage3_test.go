@@ -238,6 +238,8 @@ func TestStage3ReadingThePastAsOfAndUpgrades(t *testing.T) {
 		assertError(t, st, errMap, 422, "validation_failed") // 422 as_of checked before 404 deployment_id!
 		st, _, errMap = e.req("GET", "/deployments/d1?as_of="+badAsOf, "tok-ops", "", "")
 		assertError(t, st, errMap, 422, "validation_failed")
+		st, _, errMap = e.req("GET", "/deployments/unknown-dep?as_of="+badAsOf, "tok-ops", "", "")
+		assertError(t, st, errMap, 404, "not_found") // path 404 precedes 422 query check!
 	}
 
 	// Build a multi-day timeline with gap days, same-day multiple edits, close & reopen, exploited & overdue!

@@ -227,9 +227,10 @@ type DepScanAtDay struct {
 	Day      int64            `json:"day"`
 	Packages []PackageVersion `json:"packages"`
 
-	idxOnce  sync.Once
-	verByPkg map[EcoPkg]string
-	viaByPkg map[EcoPkg][]string
+	idxOnce     sync.Once
+	verByPkg    map[EcoPkg]string
+	parsedByPkg map[EcoPkg]PlannerRunningPackage
+	viaByPkg    map[EcoPkg][]string
 }
 
 func newDepScanAtDay(day int64, sortedPkgs []PackageVersion) *DepScanAtDay {
@@ -407,7 +408,7 @@ func (ae *AdvisoryEntry) MatchesVersion(v Version) bool {
 	return false
 }
 
-// StoredExposure tracks persistent open exposure state (§9 + Stage 2 ecosystem).
+// StoredExposure tracks persistent open exposure state (§9 + Stage 2 ecosystem + Stage 3 startDay).
 type StoredExposure struct {
 	DeploymentID string `json:"deployment_id"`
 	AdvisoryID   string `json:"advisory_id"`
@@ -416,6 +417,7 @@ type StoredExposure struct {
 	Version      string `json:"version"`
 	OpenedDay    int64  `json:"opened_day"`
 	FixBy        int64  `json:"fix_by"`
+	startDay     int64
 }
 
 // ExposureView is the external JSON representation returned by GET /exposures (§9 + Stage 3 via).

@@ -17,6 +17,8 @@ COPY --from=builder /out/exposure /app/exposure
 
 ENV PORT=8080
 ENV DATA_DIR=/app/data
+ENV GOGC=200
+ENV GOMEMLIMIT=2500MiB
 
 EXPOSE 8080
 

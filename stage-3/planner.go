@@ -678,19 +678,94 @@ func ComputeBaselinePlan(in PlanInput) []Upgrade {
 	})
 
 	plannedByDepPkg := make(map[depEcoPkg]ParsedRelease, in.Slots)
+	plannedByDepEco := make(map[depEco][]ParsedRelease, 64)
 	sharedSlots := make(map[sharedSlotKey]struct{}, in.Slots)
+	sharedEcoPkgs := make(map[EcoPkg]struct{}, in.Slots)
 	usedSlots := 0
 	upgrades := make([]Upgrade, 0, in.Slots)
+
+	// Pre-index running incoming requirements once per eligible deployment so single-upgrade
+	// Rule 3 checks are O(deg) instead of scanning all running packages on every candidate!
+	type incomingEdge struct {
+		fromPkg string
+		rng     ParsedRange
+	}
+	inReqsByDepPkg := make(map[depEcoPkg][]incomingEdge, 256)
+	indexedDep := make(map[string]struct{}, 128)
+	for _, c := range list {
+		if _, done := indexedDep[c.deploymentID]; done {
+			continue
+		}
+		indexedDep[c.deploymentID] = struct{}{}
+		dep := in.Deployments[c.deploymentID]
+		for wEP, wRun := range dep.Packages {
+			if wRel, ok := in.lookupReleaseByCanon(wEP.Ecosystem, wEP.Package, wRun.ParsedVersion); ok {
+				for _, req := range wRel.ParsedRequires {
+					if req.Package == wEP.Package {
+						continue
+					}
+					if _, runsTarget := dep.Packages[EcoPkg{Ecosystem: wEP.Ecosystem, Package: req.Package}]; runsTarget {
+						tk := depEcoPkg{dep: c.deploymentID, eco: wEP.Ecosystem, pkg: req.Package}
+						inReqsByDepPkg[tk] = append(inReqsByDepPkg[tk], incomingEdge{
+							fromPkg: wEP.Package,
+							rng:     req.ParsedRange,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	canAddFast := func(dep PlannerDeployment, eco, pkg string, rel ParsedRelease) bool {
+		// 1. Forward requirements OF `rel`
+		for _, req := range rel.ParsedRequires {
+			qEP := EcoPkg{Ecosystem: eco, Package: req.Package}
+			qRun, runs := dep.Packages[qEP]
+			if !runs {
+				return false
+			}
+			qVer := qRun.ParsedVersion
+			if qPlan, isPlanned := plannedByDepPkg[depEcoPkg{dep: dep.DeploymentID, eco: eco, pkg: req.Package}]; isPlanned {
+				qVer = qPlan.ParsedVersion
+			}
+			if !req.ParsedRange.Contains(qVer) {
+				return false
+			}
+		}
+		// 2a. Incoming requirements from UNCHANGED running packages on (dep, eco, pkg)
+		for _, edge := range inReqsByDepPkg[depEcoPkg{dep: dep.DeploymentID, eco: eco, pkg: pkg}] {
+			if _, fromWasUpgraded := plannedByDepPkg[depEcoPkg{dep: dep.DeploymentID, eco: eco, pkg: edge.fromPkg}]; !fromWasUpgraded {
+				if !edge.rng.Contains(rel.ParsedVersion) {
+					return false
+				}
+			}
+		}
+		// 2b. Incoming requirements from ALREADY-PLANNED packages on (dep, eco)
+		for _, pRel := range plannedByDepEco[depEco{dep: dep.DeploymentID, eco: eco}] {
+			if pRel.Package == pkg {
+				continue
+			}
+			for _, req := range pRel.ParsedRequires {
+				if req.Package == pkg && !req.ParsedRange.Contains(rel.ParsedVersion) {
+					return false
+				}
+			}
+		}
+		return true
+	}
 
 	applyUpgrade := func(u Upgrade, rel ParsedRelease) {
 		dk := depEcoPkg{dep: u.DeploymentID, eco: u.Ecosystem, pkg: u.Package}
 		plannedByDepPkg[dk] = rel
+		de := depEco{dep: u.DeploymentID, eco: u.Ecosystem}
+		plannedByDepEco[de] = append(plannedByDepEco[de], rel)
 		if u.Ecosystem == EcoPlain {
 			usedSlots++
 		} else {
 			sk := sharedSlotKey{eco: u.Ecosystem, pkg: u.Package, canonVer: rel.ParsedVersion.CanonKey()}
 			if _, exists := sharedSlots[sk]; !exists {
 				sharedSlots[sk] = struct{}{}
+				sharedEcoPkgs[EcoPkg{Ecosystem: u.Ecosystem, Package: u.Package}] = struct{}{}
 				usedSlots++
 			}
 		}
@@ -706,8 +781,13 @@ func ComputeBaselinePlan(in PlanInput) []Upgrade {
 				if _, already := plannedByDepPkg[dk]; already {
 					continue
 				}
-				if c.eco == EcoPlain && usedSlots >= in.Slots {
-					continue
+				if usedSlots >= in.Slots {
+					if c.eco == EcoPlain {
+						continue
+					}
+					if _, hasShared := sharedEcoPkgs[EcoPkg{Ecosystem: c.eco, Package: c.pkg}]; !hasShared {
+						continue
+					}
 				}
 
 				dep := in.Deployments[c.deploymentID]
@@ -734,7 +814,7 @@ func ComputeBaselinePlan(in PlanInput) []Upgrade {
 					if usedSlots+addCost > in.Slots {
 						continue
 					}
-					if !CanAddSingleUpgradeRule3(&in, dep, c.eco, c.pkg, rel, plannedByDepPkg) {
+					if !canAddFast(dep, c.eco, c.pkg, rel) {
 						continue
 					}
 
@@ -765,8 +845,13 @@ func ComputeBaselinePlan(in PlanInput) []Upgrade {
 			if _, already := plannedByDepPkg[dk]; already {
 				continue
 			}
-			if c.eco == EcoPlain && remSlots <= 0 {
-				continue
+			if remSlots <= 0 {
+				if c.eco == EcoPlain {
+					continue
+				}
+				if _, hasShared := sharedEcoPkgs[EcoPkg{Ecosystem: c.eco, Package: c.pkg}]; !hasShared {
+					continue
+				}
 			}
 
 			deKey := depEco{dep: c.deploymentID, eco: c.eco}
@@ -819,7 +904,7 @@ func ComputeBaselinePlan(in PlanInput) []Upgrade {
 func ValidatePlan(in PlanInput, upgrades []Upgrade) error {
 	plannedByDepPkg := make(map[depEcoPkg]ParsedRelease, len(upgrades))
 	sharedSlots := make(map[sharedSlotKey]struct{}, max(1, in.Slots))
-	upgradedDepEcos := make(map[depEco]struct{}, len(upgrades))
+	upgradedDeps := make(map[string]struct{}, len(upgrades))
 	usedSlots := 0
 
 	eligDeps := make(map[string]PlannerDeployment, len(in.Deployments))
@@ -900,47 +985,45 @@ func ValidatePlan(in PlanInput, upgrades []Upgrade) error {
 			}
 		}
 		plannedByDepPkg[dk] = targetRel
-		upgradedDepEcos[depEco{dep: u.DeploymentID, eco: u.Ecosystem}] = struct{}{}
+		upgradedDeps[u.DeploymentID] = struct{}{}
 	}
 
 	if usedSlots > in.Slots {
 		return fmt.Errorf("plan uses %d slots, exceeds limit %d", usedSlots, in.Slots)
 	}
 
-	// Stage 3 Rule 3 sentence 3: check requirements OF and ON every upgraded package per (dep, eco).
-	for de := range upgradedDepEcos {
-		dep := in.Deployments[de.dep]
+	// Stage 3 Rule 3 sentence 3: check requirements OF and ON every upgraded package per upgraded deployment.
+	for depID := range upgradedDeps {
+		dep := in.Deployments[depID]
 		for ep, runPkg := range dep.Packages {
-			if ep.Ecosystem != de.eco {
-				continue
-			}
-			dk := depEcoPkg{dep: de.dep, eco: de.eco, pkg: ep.Package}
+			eco := ep.Ecosystem
+			dk := depEcoPkg{dep: depID, eco: eco, pkg: ep.Package}
 			if uRel, isUpgraded := plannedByDepPkg[dk]; isUpgraded {
 				// Requirement OF an upgraded package must hold.
 				for _, req := range uRel.ParsedRequires {
-					qEP := EcoPkg{Ecosystem: de.eco, Package: req.Package}
+					qEP := EcoPkg{Ecosystem: eco, Package: req.Package}
 					qRun, runs := dep.Packages[qEP]
 					if !runs {
 						return fmt.Errorf("rule 3 violated on %s: upgraded %s/%s@%s requires missing package %s",
-							de.dep, de.eco, ep.Package, uRel.Version, req.Package)
+							depID, eco, ep.Package, uRel.Version, req.Package)
 					}
 					qVer := qRun.ParsedVersion
-					if qPlan, qUp := plannedByDepPkg[depEcoPkg{dep: de.dep, eco: de.eco, pkg: req.Package}]; qUp {
+					if qPlan, qUp := plannedByDepPkg[depEcoPkg{dep: depID, eco: eco, pkg: req.Package}]; qUp {
 						qVer = qPlan.ParsedVersion
 					}
 					if !req.ParsedRange.Contains(qVer) {
 						return fmt.Errorf("rule 3 violated on %s: upgraded %s/%s@%s requirement on %s (%s) fails",
-							de.dep, de.eco, ep.Package, uRel.Version, req.Package, qVer.Raw)
+							depID, eco, ep.Package, uRel.Version, req.Package, qVer.Raw)
 					}
 				}
 			} else {
 				// Unchanged running package: any requirement it places ON an upgraded package must hold.
-				if curRel, ok := in.lookupReleaseByCanon(de.eco, ep.Package, runPkg.ParsedVersion); ok {
+				if curRel, ok := in.lookupReleaseByCanon(eco, ep.Package, runPkg.ParsedVersion); ok {
 					for _, req := range curRel.ParsedRequires {
-						if qPlan, qUp := plannedByDepPkg[depEcoPkg{dep: de.dep, eco: de.eco, pkg: req.Package}]; qUp {
+						if qPlan, qUp := plannedByDepPkg[depEcoPkg{dep: depID, eco: eco, pkg: req.Package}]; qUp {
 							if !req.ParsedRange.Contains(qPlan.ParsedVersion) {
 								return fmt.Errorf("rule 3 violated on %s: unchanged %s/%s@%s requirement on upgraded %s@%s fails",
-									de.dep, de.eco, ep.Package, runPkg.Version, req.Package, qPlan.Version)
+									depID, eco, ep.Package, runPkg.Version, req.Package, qPlan.Version)
 							}
 						}
 					}
