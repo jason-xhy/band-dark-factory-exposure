@@ -5,13 +5,36 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"regexp"
 	"sort"
 	"strconv"
 	"unicode/utf8"
 )
 
-var strictIntRe = regexp.MustCompile(`\A(0|-?[1-9][0-9]*)\z`)
+// isStrictIntString checks \A(0|-?[1-9][0-9]*)\z without regex overhead.
+func isStrictIntString(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	if s == "0" {
+		return true
+	}
+	idx := 0
+	if s[0] == '-' {
+		if len(s) == 1 {
+			return false
+		}
+		idx = 1
+	}
+	if s[idx] < '1' || s[idx] > '9' {
+		return false
+	}
+	for i := idx + 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 // JKind identifies the exact JSON token/value type.
 type JKind int
@@ -151,7 +174,7 @@ func (v JValue) writeCanonical(buf *bytes.Buffer) {
 		}
 	case JNumber:
 		// Normalize integer/number representation if needed.
-		if i, err := strconv.ParseInt(v.Num, 10, 64); err == nil && strictIntRe.MatchString(v.Num) {
+		if i, err := strconv.ParseInt(v.Num, 10, 64); err == nil && isStrictIntString(v.Num) {
 			buf.WriteString(strconv.FormatInt(i, 10))
 		} else {
 			buf.WriteString(v.Num)
@@ -309,7 +332,7 @@ func parseStrictInt(val JValue, minVal, maxVal int64) (int64, error) {
 	if val.Kind != JNumber {
 		return 0, fmt.Errorf("expected integer")
 	}
-	if !strictIntRe.MatchString(val.Num) {
+	if !isStrictIntString(val.Num) {
 		return 0, fmt.Errorf("expected exact integer, got %q", val.Num)
 	}
 	n, err := strconv.ParseInt(val.Num, 10, 64)

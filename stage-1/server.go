@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1315,11 +1317,11 @@ func (s *Server) handleGetExposures(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 
-		sort.Slice(views, func(i, j int) bool {
-			if views[i].DeploymentID != views[j].DeploymentID {
-				return views[i].DeploymentID < views[j].DeploymentID
+		slices.SortFunc(views, func(a, b ExposureView) int {
+			if c := cmp.Compare(a.DeploymentID, b.DeploymentID); c != 0 {
+				return c
 			}
-			return views[i].AdvisoryID < views[j].AdvisoryID
+			return cmp.Compare(a.AdvisoryID, b.AdvisoryID)
 		})
 
 		hasMore := false

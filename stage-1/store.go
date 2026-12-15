@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -224,8 +226,8 @@ func (st *StoreState) toSnapshotData() SnapshotData {
 	for _, t := range st.teams {
 		teams = append(teams, t)
 	}
-	sort.Slice(teams, func(i, j int) bool {
-		return teams[i].TeamID < teams[j].TeamID
+	slices.SortFunc(teams, func(a, b Team) int {
+		return cmp.Compare(a.TeamID, b.TeamID)
 	})
 
 	activeTokens := make([]ActiveTokenEntry, 0, len(st.activeTokens))
@@ -236,71 +238,75 @@ func (st *StoreState) toSnapshotData() SnapshotData {
 			TeamID: c.TeamID,
 		})
 	}
-	sort.Slice(activeTokens, func(i, j int) bool {
-		return activeTokens[i].Token < activeTokens[j].Token
+	slices.SortFunc(activeTokens, func(a, b ActiveTokenEntry) int {
+		return cmp.Compare(a.Token, b.Token)
 	})
 
 	usedTokens := make([]string, 0, len(st.usedTokens))
 	for tok := range st.usedTokens {
 		usedTokens = append(usedTokens, tok)
 	}
-	sort.Strings(usedTokens)
+	slices.Sort(usedTokens)
 
 	deployments := make([]Deployment, 0, len(st.deployments))
 	for _, d := range st.deployments {
 		deployments = append(deployments, d.Clone())
 	}
-	sort.Slice(deployments, func(i, j int) bool {
-		return deployments[i].DeploymentID < deployments[j].DeploymentID
+	slices.SortFunc(deployments, func(a, b Deployment) int {
+		return cmp.Compare(a.DeploymentID, b.DeploymentID)
 	})
 
 	releases := make([]Release, 0, len(st.releasesSet))
 	for _, r := range st.releasesSet {
 		releases = append(releases, r)
 	}
-	sort.Slice(releases, func(i, j int) bool {
-		if releases[i].Package != releases[j].Package {
-			return releases[i].Package < releases[j].Package
+	slices.SortFunc(releases, func(a, b Release) int {
+		if c := cmp.Compare(a.Package, b.Package); c != 0 {
+			return c
 		}
-		return releases[i].Version < releases[j].Version
+		return cmp.Compare(a.Version, b.Version)
 	})
 
 	advisories := make([]Advisory, 0, len(st.advisories))
 	for _, a := range st.advisories {
 		advisories = append(advisories, a.Advisory.Clone())
 	}
-	sort.Slice(advisories, func(i, j int) bool {
-		return advisories[i].AdvisoryID < advisories[j].AdvisoryID
+	slices.SortFunc(advisories, func(a, b Advisory) int {
+		return cmp.Compare(a.AdvisoryID, b.AdvisoryID)
 	})
 
-	openExposures := make([]StoredExposure, 0, len(st.openExposures))
+	expPtrs := make([]*StoredExposure, 0, len(st.openExposures))
 	for _, e := range st.openExposures {
-		openExposures = append(openExposures, *e)
+		expPtrs = append(expPtrs, e)
 	}
-	sort.Slice(openExposures, func(i, j int) bool {
-		if openExposures[i].DeploymentID != openExposures[j].DeploymentID {
-			return openExposures[i].DeploymentID < openExposures[j].DeploymentID
+	slices.SortFunc(expPtrs, func(a, b *StoredExposure) int {
+		if c := cmp.Compare(a.DeploymentID, b.DeploymentID); c != 0 {
+			return c
 		}
-		return openExposures[i].AdvisoryID < openExposures[j].AdvisoryID
+		return cmp.Compare(a.AdvisoryID, b.AdvisoryID)
 	})
+	openExposures := make([]StoredExposure, len(expPtrs))
+	for i, p := range expPtrs {
+		openExposures[i] = *p
+	}
 
 	plans := make([]Plan, 0, len(st.plansByDay))
 	for _, p := range st.plansByDay {
 		plans = append(plans, p.Clone())
 	}
-	sort.Slice(plans, func(i, j int) bool {
-		return plans[i].Day < plans[j].Day
+	slices.SortFunc(plans, func(a, b Plan) int {
+		return cmp.Compare(a.Day, b.Day)
 	})
 
 	idemp := make([]IdempotencyRecord, 0, len(st.idempotency))
 	for _, r := range st.idempotency {
 		idemp = append(idemp, r)
 	}
-	sort.Slice(idemp, func(i, j int) bool {
-		if idemp[i].CallerScope != idemp[j].CallerScope {
-			return idemp[i].CallerScope < idemp[j].CallerScope
+	slices.SortFunc(idemp, func(a, b IdempotencyRecord) int {
+		if c := cmp.Compare(a.CallerScope, b.CallerScope); c != 0 {
+			return c
 		}
-		return idemp[i].Key < idemp[j].Key
+		return cmp.Compare(a.Key, b.Key)
 	})
 
 	return SnapshotData{

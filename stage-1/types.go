@@ -2,25 +2,58 @@ package main
 
 import (
 	"fmt"
-	"regexp"
-	"strconv"
 	"strings"
 )
 
-var (
-	packageNameRe = regexp.MustCompile(`\A[a-z0-9][a-z0-9-]{0,63}\z`)
-	entityIDRe    = regexp.MustCompile(`\A[A-Za-z0-9_.:-]{1,64}\z`)
-	versionCompRe = regexp.MustCompile(`\A(0|[1-9][0-9]{0,8})\z`)
-)
-
-// IsValidPackageName checks ^[a-z0-9][a-z0-9-]{0,63}$ (§3).
+// IsValidPackageName checks ^[a-z0-9][a-z0-9-]{0,63}$ (§3) without regex overhead.
 func IsValidPackageName(s string) bool {
-	return packageNameRe.MatchString(s)
+	if len(s) < 1 || len(s) > 64 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
-// IsValidID checks ^[A-Za-z0-9_.:-]{1,64}$ (§3).
+// IsValidID checks ^[A-Za-z0-9_.:-]{1,64}$ (§3) without regex overhead.
 func IsValidID(s string) bool {
-	return entityIDRe.MatchString(s)
+	if len(s) < 1 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == ':' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func parseVersionComponent(s string) (int64, bool) {
+	if len(s) < 1 || len(s) > 9 {
+		return 0, false
+	}
+	if len(s) > 1 && s[0] == '0' {
+		return 0, false
+	}
+	var n int64
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int64(c-'0')
+	}
+	return n, true
 }
 
 // Version represents MAJOR.MINOR.PATCH with numeric comparison (§3).
@@ -34,7 +67,6 @@ type Version struct {
 // ParseVersion strictly validates and parses MAJOR.MINOR.PATCH (§3).
 // Each component is 0..999999999 with no leading zero (0 itself allowed).
 func ParseVersion(s string) (Version, error) {
-	// Must have exact 2 dots and nothing else.
 	first := strings.IndexByte(s, '.')
 	if first <= 0 {
 		return Version{}, fmt.Errorf("invalid version %q", s)
@@ -50,13 +82,10 @@ func ParseVersion(s string) (Version, error) {
 	if strings.IndexByte(p3, '.') >= 0 {
 		return Version{}, fmt.Errorf("invalid version %q", s)
 	}
-	if !versionCompRe.MatchString(p1) || !versionCompRe.MatchString(p2) || !versionCompRe.MatchString(p3) {
-		return Version{}, fmt.Errorf("invalid version %q", s)
-	}
-	maj, err1 := strconv.ParseInt(p1, 10, 64)
-	min, err2 := strconv.ParseInt(p2, 10, 64)
-	pat, err3 := strconv.ParseInt(p3, 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
+	maj, ok1 := parseVersionComponent(p1)
+	min, ok2 := parseVersionComponent(p2)
+	pat, ok3 := parseVersionComponent(p3)
+	if !ok1 || !ok2 || !ok3 {
 		return Version{}, fmt.Errorf("invalid version %q", s)
 	}
 	return Version{Major: maj, Minor: min, Patch: pat, Raw: s}, nil

@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 )
 
@@ -543,25 +544,212 @@ func syncDir(dir string) error {
 	return closeErr
 }
 
-// MarshalExportDocument builds a signed/sealed ExportEnvelope (§13).
+// appendCanonicalSnapshotData appends deterministic SnapshotData JSON directly onto dst
+// with zero reflection for all high-volume ASCII-validated entities (Teams, Deployments,
+// Packages, Releases, Advisories, Ranges, and OpenExposures).
+func appendCanonicalSnapshotData(dst []byte, data SnapshotData) ([]byte, error) {
+	activeRaw, err := json.Marshal(data.ActiveTokens)
+	if err != nil {
+		return nil, err
+	}
+	usedRaw, err := json.Marshal(data.UsedTokens)
+	if err != nil {
+		return nil, err
+	}
+	plansRaw, err := json.Marshal(data.Plans)
+	if err != nil {
+		return nil, err
+	}
+	idempRaw, err := json.Marshal(data.IdempotencyRecords)
+	if err != nil {
+		return nil, err
+	}
+
+	buf := dst
+
+	// teams
+	buf = append(buf, `{"teams":[`...)
+	for i, t := range data.Teams {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"team_id":"`...)
+		buf = append(buf, t.TeamID...)
+		buf = append(buf, `"}`...)
+	}
+
+	// active_tokens, used_tokens
+	buf = append(buf, `],"active_tokens":`...)
+	buf = append(buf, activeRaw...)
+	buf = append(buf, `,"used_tokens":`...)
+	buf = append(buf, usedRaw...)
+
+	// deployments
+	buf = append(buf, `,"deployments":[`...)
+	for i, d := range data.Deployments {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, d.DeploymentID...)
+		buf = append(buf, `","team_id":"`...)
+		buf = append(buf, d.TeamID...)
+		buf = append(buf, `","criticality":`...)
+		buf = strconv.AppendInt(buf, int64(d.Criticality), 10)
+		buf = append(buf, `,"windows":[`...)
+		for j, w := range d.Windows {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = strconv.AppendInt(buf, int64(w), 10)
+		}
+		buf = append(buf, `],"packages":[`...)
+		for j, pv := range d.Packages {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"package":"`...)
+			buf = append(buf, pv.Package...)
+			buf = append(buf, `","version":"`...)
+			buf = append(buf, pv.Version...)
+			buf = append(buf, `"}`...)
+		}
+		buf = append(buf, `],"last_scan_day":`...)
+		if d.LastScanDay == nil {
+			buf = append(buf, "null}"...)
+		} else {
+			buf = strconv.AppendInt(buf, *d.LastScanDay, 10)
+			buf = append(buf, '}')
+		}
+	}
+
+	// releases
+	buf = append(buf, `],"releases":[`...)
+	for i, r := range data.Releases {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"package":"`...)
+		buf = append(buf, r.Package...)
+		buf = append(buf, `","version":"`...)
+		buf = append(buf, r.Version...)
+		buf = append(buf, `","day":`...)
+		buf = strconv.AppendInt(buf, r.Day, 10)
+		buf = append(buf, '}')
+	}
+
+	// advisories
+	buf = append(buf, `],"advisories":[`...)
+	for i, a := range data.Advisories {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"advisory_id":"`...)
+		buf = append(buf, a.AdvisoryID...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, a.Package...)
+		buf = append(buf, `","ranges":[`...)
+		for j, rng := range a.Ranges {
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"introduced":`...)
+			if rng.Introduced == nil {
+				buf = append(buf, "null"...)
+			} else {
+				buf = append(buf, '"')
+				buf = append(buf, *rng.Introduced...)
+				buf = append(buf, '"')
+			}
+			buf = append(buf, `,"fixed":`...)
+			if rng.Fixed == nil {
+				buf = append(buf, "null}"...)
+			} else {
+				buf = append(buf, '"')
+				buf = append(buf, *rng.Fixed...)
+				buf = append(buf, `"}`...)
+			}
+		}
+		buf = append(buf, `],"severity":`...)
+		buf = strconv.AppendInt(buf, int64(a.Severity), 10)
+		buf = append(buf, `,"likelihood":`...)
+		buf = strconv.AppendInt(buf, int64(a.Likelihood), 10)
+		buf = append(buf, `,"published_day":`...)
+		buf = strconv.AppendInt(buf, a.PublishedDay, 10)
+		buf = append(buf, `,"exploited_day":`...)
+		if a.ExploitedDay == nil {
+			buf = append(buf, "null}"...)
+		} else {
+			buf = strconv.AppendInt(buf, *a.ExploitedDay, 10)
+			buf = append(buf, '}')
+		}
+	}
+
+	// open_exposures
+	buf = append(buf, `],"open_exposures":[`...)
+	for i, e := range data.OpenExposures {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, e.DeploymentID...)
+		buf = append(buf, `","advisory_id":"`...)
+		buf = append(buf, e.AdvisoryID...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, e.Package...)
+		buf = append(buf, `","version":"`...)
+		buf = append(buf, e.Version...)
+		buf = append(buf, `","opened_day":`...)
+		buf = strconv.AppendInt(buf, e.OpenedDay, 10)
+		buf = append(buf, `,"fix_by":`...)
+		buf = strconv.AppendInt(buf, e.FixBy, 10)
+		buf = append(buf, '}')
+	}
+
+	// plans, highest_accepted_day, idempotency_records
+	buf = append(buf, `],"plans":`...)
+	buf = append(buf, plansRaw...)
+	buf = append(buf, `,"highest_accepted_day":`...)
+	buf = strconv.AppendInt(buf, data.HighestAcceptedDay, 10)
+	buf = append(buf, `,"idempotency_records":`...)
+	buf = append(buf, idempRaw...)
+	buf = append(buf, '}')
+
+	return buf, nil
+}
+
+// MarshalExportDocument builds a signed/sealed ExportEnvelope in a single zero-copy allocation (§13).
 func MarshalExportDocument(data SnapshotData) ([]byte, error) {
-	dataRaw, err := json.Marshal(data)
+	estSize := 512 + len(data.Teams)*32 + len(data.Deployments)*1200 +
+		len(data.Releases)*64 + len(data.Advisories)*180 + len(data.OpenExposures)*168
+	buf := make([]byte, 0, estSize)
+
+	buf = append(buf, `{"format":"`...)
+	buf = append(buf, exportFormatTag...)
+	buf = append(buf, `","format_version":`...)
+	buf = strconv.AppendInt(buf, exportFormatVersion, 10)
+	buf = append(buf, `,"sha256":"`...)
+	shaOffset := len(buf)
+	buf = append(buf, "0000000000000000000000000000000000000000000000000000000000000000"...)
+	buf = append(buf, `","data":`...)
+	dataStart := len(buf)
+
+	var err error
+	buf, err = appendCanonicalSnapshotData(buf, data)
 	if err != nil {
 		return nil, err
 	}
-	dataVal, err := ParseStrictJSON(dataRaw)
-	if err != nil {
-		return nil, err
-	}
-	canon := dataVal.CanonicalJSON()
-	sum := sha256.Sum256([]byte(exportChecksumPrefix + canon))
-	env := ExportEnvelope{
-		Format:        exportFormatTag,
-		FormatVersion: exportFormatVersion,
-		SHA256:        hex.EncodeToString(sum[:]),
-		Data:          data,
-	}
-	return json.Marshal(env)
+	dataEnd := len(buf)
+	buf = append(buf, '}')
+
+	h := sha256.New()
+	_, _ = h.Write([]byte(exportChecksumPrefix))
+	_, _ = h.Write(buf[dataStart:dataEnd])
+	var sum [32]byte
+	h.Sum(sum[:0])
+	hex.Encode(buf[shaOffset:shaOffset+64], sum[:])
+
+	return buf, nil
 }
 
 // ParseAndVerifyImportDocument strictly validates an ExportEnvelope JSON payload,
@@ -592,14 +780,26 @@ func ParseAndVerifyImportDocument(raw []byte) (SnapshotData, error) {
 		return SnapshotData{}, fmt.Errorf("missing data object")
 	}
 
-	canon := dataVal.CanonicalJSON()
-	sum := sha256.Sum256([]byte(exportChecksumPrefix + canon))
-	expectedSha := hex.EncodeToString(sum[:])
+	parsedData, err := parseStrictSnapshotData(dataVal)
+	if err != nil {
+		return SnapshotData{}, err
+	}
+
+	estSize := 512 + len(parsedData.Teams)*32 + len(parsedData.Deployments)*1200 +
+		len(parsedData.Releases)*64 + len(parsedData.Advisories)*180 + len(parsedData.OpenExposures)*168
+	canonicalDataRaw, err := appendCanonicalSnapshotData(make([]byte, 0, estSize), parsedData)
+	if err != nil {
+		return SnapshotData{}, err
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte(exportChecksumPrefix))
+	_, _ = h.Write(canonicalDataRaw)
+	expectedSha := hex.EncodeToString(h.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(gotSha), []byte(expectedSha)) != 1 {
 		return SnapshotData{}, fmt.Errorf("export checksum mismatch")
 	}
 
-	return parseStrictSnapshotData(dataVal)
+	return parsedData, nil
 }
 
 const maxSafeDay int64 = math.MaxInt64 - 10000

@@ -596,3 +596,162 @@ func TestPaginationAndConcurrencyAndMaxScale(t *testing.T) {
 	}
 	t.Logf("3,000 exposures paginated + 200-slot plan computed in %v (plan=%v)", time.Since(start), planElapsed)
 }
+
+func TestMaxScaleExportUnderOneSecond(t *testing.T) {
+	// Directly populate a full §2 max-scale state (20 teams, 300 deployments x 30 packages,
+	// 3,000 releases, 600 advisories -> 54,000 open exposures) and verify GET /_test/export < 1s
+	// and pretty-printed/key-sorted POST /_test/import < 10s.
+	e := newTestEnv(t)
+
+	teams := make([]Team, 20)
+	activeTokens := []ActiveTokenEntry{
+		{Token: "tok-feed", Kind: CallerFeed},
+		{Token: "tok-scanner", Kind: CallerScanner},
+		{Token: "tok-ops", Kind: CallerOps},
+	}
+	usedTokens := []string{"tok-feed", "tok-scanner", "tok-ops"}
+	for i := 0; i < 20; i++ {
+		tid := fmt.Sprintf("team-%02d", i)
+		tok := fmt.Sprintf("tok-team-%02d", i)
+		teams[i] = Team{TeamID: tid}
+		activeTokens = append(activeTokens, ActiveTokenEntry{Token: tok, Kind: CallerTeam, TeamID: tid})
+		usedTokens = append(usedTokens, tok)
+	}
+
+	releases := make([]Release, 0, 3000)
+	for p := 0; p < 100; p++ {
+		pkg := fmt.Sprintf("pkg-%03d", p)
+		for v := 0; v < 30; v++ {
+			releases = append(releases, Release{
+				Package: pkg,
+				Version: fmt.Sprintf("1.%d.0", v),
+				Day:     0,
+			})
+		}
+	}
+
+	s100 := "1.0.0"
+	s129 := "1.29.0"
+	advisories := make([]Advisory, 0, 600)
+	for p := 0; p < 100; p++ {
+		pkg := fmt.Sprintf("pkg-%03d", p)
+		for a := 0; a < 6; a++ {
+			advisories = append(advisories, Advisory{
+				AdvisoryID:   fmt.Sprintf("ADV-%03d-%d", p, a),
+				Package:      pkg,
+				Ranges:       []VersionRange{{Introduced: &s100, Fixed: &s129}},
+				Severity:     75,
+				Likelihood:   300,
+				PublishedDay: 1,
+			})
+		}
+	}
+
+	scanDay := int64(2)
+	deployments := make([]Deployment, 300)
+	openExposures := make([]StoredExposure, 0, 54000)
+	for d := 0; d < 300; d++ {
+		did := fmt.Sprintf("dep-%03d", d)
+		pkgs := make([]PackageVersion, 30)
+		for j := 0; j < 30; j++ {
+			pIdx := (d + j) % 100
+			pkg := fmt.Sprintf("pkg-%03d", pIdx)
+			pkgs[j] = PackageVersion{Package: pkg, Version: "1.0.0"}
+			for a := 0; a < 6; a++ {
+				openExposures = append(openExposures, StoredExposure{
+					DeploymentID: did,
+					AdvisoryID:   fmt.Sprintf("ADV-%03d-%d", pIdx, a),
+					Package:      pkg,
+					Version:      "1.0.0",
+					OpenedDay:    2,
+					FixBy:        32,
+				})
+			}
+		}
+		deployments[d] = Deployment{
+			DeploymentID: did,
+			TeamID:       fmt.Sprintf("team-%02d", d%20),
+			Criticality:  (d % 5) + 1,
+			Windows:      []int{d % 7, (d + 3) % 7},
+			Packages:     pkgs,
+			LastScanDay:  &scanDay,
+		}
+	}
+
+	idempRecords := make([]IdempotencyRecord, 0, 4000)
+	for i := 0; i < 4000; i++ {
+		idempRecords = append(idempRecords, IdempotencyRecord{
+			CallerScope:   "role:feed",
+			Key:           fmt.Sprintf("idem-scale-%04d", i),
+			Method:        "POST",
+			Path:          "/releases",
+			CanonicalBody: fmt.Sprintf(`{"day":0,"package":"pkg-%03d","version":"1.%d.0"}`, i%100, i%30),
+			Status:        201,
+			ResponseBody:  fmt.Sprintf(`{"release":{"package":"pkg-%03d","version":"1.%d.0","day":0}}`, i%100, i%30),
+		})
+	}
+
+	seedSnap := SnapshotData{
+		Teams:              teams,
+		ActiveTokens:       activeTokens,
+		UsedTokens:         usedTokens,
+		Deployments:        deployments,
+		Releases:           releases,
+		Advisories:         advisories,
+		OpenExposures:      openExposures,
+		Plans:              []Plan{},
+		HighestAcceptedDay: 2,
+		IdempotencyRecords: idempRecords,
+	}
+	seedDoc, err := MarshalExportDocument(seedSnap)
+	if err != nil {
+		t.Fatalf("MarshalExportDocument: %v", err)
+	}
+	// Notice seedSnap wasn't sorted via toSnapshotData yet, so load into store directly via buildStateFromSnapshot
+	st0, err := buildStateFromSnapshot(seedSnap, 1, 0)
+	if err != nil {
+		t.Fatalf("buildStateFromSnapshot: %v", err)
+	}
+	_ = seedDoc
+	e.store.mu.Lock()
+	e.store.state = st0
+	e.store.mu.Unlock()
+
+	t0 := time.Now()
+	resp, err := http.Get(e.srv.URL + "/_test/export")
+	if err != nil {
+		t.Fatalf("http.Get export: %v", err)
+	}
+	exportRawBytes, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	exportElapsed := time.Since(t0)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("max-scale export status=%d err=%v", resp.StatusCode, err)
+	}
+	if exportElapsed >= 800*time.Millisecond {
+		t.Fatalf("max-scale GET /_test/export too slow: %v (bytes=%d)", exportElapsed, len(exportRawBytes))
+	}
+
+	var exportParsed map[string]any
+	if err := json.Unmarshal(exportRawBytes, &exportParsed); err != nil {
+		t.Fatalf("unmarshal export: %v", err)
+	}
+
+	// Pretty-print with sorted map keys (equivalent to Python json.dumps(..., indent=2, sort_keys=True))
+	prettyBytes, err := json.MarshalIndent(exportParsed, "", "  ")
+	if err != nil {
+		t.Fatalf("MarshalIndent: %v", err)
+	}
+
+	e2 := newTestEnv(t)
+	t1 := time.Now()
+	impCode, impRaw, _ := e2.req("POST", "/_test/import", "", "", string(prettyBytes))
+	importElapsed := time.Since(t1)
+	if impCode != 204 {
+		t.Fatalf("max-scale import failed: %d %s", impCode, impRaw)
+	}
+	if importElapsed >= 9*time.Second {
+		t.Fatalf("max-scale POST /_test/import too slow: %v", importElapsed)
+	}
+	t.Logf("max-scale (54,000 exposures, %d bytes): export=%v, pretty-import=%v", len(exportRawBytes), exportElapsed, importElapsed)
+}
