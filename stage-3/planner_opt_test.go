@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -686,3 +687,161 @@ func TestStage3PolicyQuarterBenchmarks(t *testing.T) {
 	t.Logf("AGGREGATE ACROSS ALL 6 STAGE-3 SCENARIOS: Base=%d -> Opt=%d (Loss Reduction = -%.2f%%)",
 		totBase, totOpt, aggRed)
 }
+
+func TestStage3MaxScaleMonotoneChainLatency(t *testing.T) {
+	e := newTestEnv(t)
+
+	ecos := []string{EcoPlain, EcoWren, EcoHeron, EcoCrane}
+	const (
+		nDeps      = 300
+		pkgsPerDep = 30
+		nPkgs      = 100
+		nRels      = 30
+		nAdvs      = 600
+	)
+
+	var teamJSON, depJSON []string
+	for i := 0; i < 10; i++ {
+		teamJSON = append(teamJSON, fmt.Sprintf(`{"team_id":"t%d","token":"tok-t%d"}`, i, i))
+	}
+	for i := 0; i < nDeps; i++ {
+		depJSON = append(depJSON, fmt.Sprintf(`{"deployment_id":"d%03d","team_id":"t%d","criticality":%d,"windows":[0,1,2,3,4,5,6]}`,
+			i, i%10, (i%5)+1))
+	}
+	resetBody := fmt.Sprintf(`{"teams":[%s],"deployments":[%s],"feed_token":"tok-feed","scanner_token":"tok-scanner","ops_token":"tok-ops"}`,
+		strings.Join(teamJSON, ","), strings.Join(depJSON, ","))
+	if code, raw, _ := e.req("POST", "/_test/reset", "", "", resetBody); code != 204 {
+		t.Fatalf("Reset expected 204, got %d: %s", code, raw)
+	}
+
+	verFor := func(eco string, major int) string {
+		switch eco {
+		case EcoPlain, EcoWren:
+			return fmt.Sprintf("%d.0.0", major)
+		case EcoHeron:
+			return fmt.Sprintf("%d.0", major)
+		default:
+			return fmt.Sprintf("%d.0-1", major)
+		}
+	}
+
+	// Seed 3,000 releases with monotone coupled chains directly via WAL state for fast test setup,
+	// matching Suite 9's exact topology and exposure state.
+	st := e.store
+	seq := st.state.walSeq + 1
+	for p := 0; p < nPkgs; p++ {
+		eco := ecos[p%4]
+		pkg := fmt.Sprintf("pkg%03d", p)
+		for r := 0; r < nRels; r++ {
+			ver := verFor(eco, r+1)
+			reqs := []Requirement{}
+			if p >= 4 && (p/4)%2 == 1 {
+				depPkg := fmt.Sprintf("pkg%03d", p-4)
+				if r == 0 {
+					fix := verFor(eco, 2)
+					reqs = []Requirement{{Package: depPkg, Range: VersionRange{Fixed: &fix}}}
+				} else {
+					vcopy := ver
+					reqs = []Requirement{{Package: depPkg, Range: VersionRange{Introduced: &vcopy}}}
+				}
+			}
+			rel := Release{Ecosystem: eco, Package: pkg, Version: ver, Day: 0, Requires: reqs}
+			if err := st.state.applyWalEntry(WalEntry{Seq: seq, Op: WalOpAddRelease, Release: &rel}); err != nil {
+				t.Fatalf("applyWalEntry release: %v", err)
+			}
+			seq++
+		}
+	}
+	for d := 0; d < nDeps; d++ {
+		pkgs := make([]PackageVersion, 0, pkgsPerDep)
+		for k := 0; k < pkgsPerDep; k++ {
+			p := (d*4 + k) % nPkgs
+			eco := ecos[p%4]
+			pkgs = append(pkgs, PackageVersion{
+				Ecosystem: eco,
+				Package:   fmt.Sprintf("pkg%03d", p),
+				Version:   verFor(eco, 1),
+			})
+		}
+		if err := st.state.applyWalEntry(WalEntry{
+			Seq:          seq,
+			Op:           WalOpScanDeployment,
+			DeploymentID: fmt.Sprintf("d%03d", d),
+			Day:          1,
+			ScanPackages: pkgs,
+		}); err != nil {
+			t.Fatalf("applyWalEntry scan: %v", err)
+		}
+		seq++
+	}
+	for dOff := 0; dOff < 10; dOff++ {
+		for a := 0; a < nAdvs; a++ {
+			if a%10 != dOff {
+				continue
+			}
+			p := a % nPkgs
+			eco := ecos[p%4]
+			fix := verFor(eco, 2)
+			adv := Advisory{
+				AdvisoryID:   fmt.Sprintf("SA%04d", a),
+				Ecosystem:    eco,
+				Package:      fmt.Sprintf("pkg%03d", p),
+				Ranges:       []VersionRange{{Fixed: &fix}},
+				Severity:     80,
+				Likelihood:   200,
+				PublishedDay: int64(2 + dOff),
+			}
+			if err := st.state.applyWalEntry(WalEntry{Seq: seq, Op: WalOpAddAdvisory, Advisory: &adv}); err != nil {
+				t.Fatalf("applyWalEntry advisory: %v", err)
+			}
+			seq++
+		}
+	}
+	// 1. Direct breakdown benchmark (without mutating store state).
+	for _, slots := range []int{50, 1000} {
+		t0 := time.Now()
+		pi := st.buildPlanInputLocked(12, slots)
+		t1 := time.Now()
+		ups := ComputePlan(pi)
+		t2 := time.Now()
+		verr := ValidatePlan(pi, ups)
+		t3 := time.Now()
+		if verr != nil {
+			t.Fatalf("ValidatePlan(slots=%d) failed: %v", slots, verr)
+		}
+		compMs := float64(t2.Sub(t1).Microseconds()) / 1000.0
+		t.Logf("Direct breakdown slots=%4d | open=%d | build=%.1fms compute=%.1fms validate=%.1fms | nUps=%d",
+			slots, len(pi.OpenExposures),
+			float64(t1.Sub(t0).Microseconds())/1000.0,
+			compMs,
+			float64(t3.Sub(t2).Microseconds())/1000.0,
+			len(ups))
+		if compMs > 150.0 {
+			t.Fatalf("ComputePlan(slots=%d) too slow: %.1fms (expected <= 150ms)", slots, compMs)
+		}
+	}
+
+	// 2. End-to-end HTTP POST /plans (including JSON decode, buildPlanInputLocked, ComputePlan, ValidatePlan, WAL fsync, JSON encode).
+	for idx, tc := range []struct {
+		day   int
+		slots int
+		key   string
+	}{
+		{day: 12, slots: 50, key: "max-p12-50"},
+		{day: 13, slots: 1000, key: "max-p13-1000"},
+	} {
+		t0 := time.Now()
+		code, raw, p := e.req("POST", "/plans", "tok-ops", tc.key,
+			fmt.Sprintf(`{"day":%d,"slots":%d}`, tc.day, tc.slots))
+		dtMs := float64(time.Since(t0).Microseconds()) / 1000.0
+		if code != 201 {
+			t.Fatalf("case %d POST /plans expected 201, got %d: %s", idx, code, raw)
+		}
+		nUps := len(p["plan"].(map[string]any)["upgrades"].([]any))
+		t.Logf("HTTP POST /plans (day=%d, slots=%d): %.1fms (n_upgrades=%d)", tc.day, tc.slots, dtMs, nUps)
+		if dtMs > 450.0 {
+			t.Fatalf("HTTP POST /plans (slots=%d) too slow: %.1fms (expected <= 450ms)", tc.slots, dtMs)
+		}
+	}
+}
+
