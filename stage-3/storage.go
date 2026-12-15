@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"cmp"
+	"compress/flate"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -13,8 +16,10 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
+	"unicode/utf8"
 )
 
 const (
@@ -291,9 +296,37 @@ func (p *PersistenceEngine) Recover() (*DiskSnapshot, []WalEntry, error) {
 }
 
 func EncodeWalFrame(entry WalEntry) ([]byte, error) {
-	payload, err := json.Marshal(entry)
-	if err != nil {
-		return nil, fmt.Errorf("marshal wal entry: %w", err)
+	var (
+		payload []byte
+		err     error
+	)
+	if entry.Op == WalOpAddPlan && entry.Plan != nil &&
+		entry.Day == 0 && entry.Role == "" && entry.TeamID == "" && entry.NewToken == "" &&
+		entry.Release == nil && entry.Yank == nil && entry.Freeze == nil &&
+		entry.Advisory == nil && entry.AdvisoryID == "" && entry.DeploymentID == "" &&
+		len(entry.ScanPackages) == 0 && entry.Criticality == nil && entry.Windows == nil {
+		est := 128 + len(entry.Plan.Upgrades)*144
+		if entry.Idemp != nil {
+			est += 192 + len(entry.Idemp.Key)*2 + len(entry.Idemp.CanonicalBody)*2 + len(entry.Idemp.ResponseBody)*2
+		}
+		payload = make([]byte, 0, est)
+		payload = append(payload, `{"generation":`...)
+		payload = strconv.AppendUint(payload, entry.Generation, 10)
+		payload = append(payload, `,"seq":`...)
+		payload = strconv.AppendUint(payload, entry.Seq, 10)
+		payload = append(payload, `,"op":"add_plan"`...)
+		if entry.Idemp != nil {
+			payload = append(payload, `,"idemp":`...)
+			payload = appendIdempotencyRecordJSON(payload, entry.Idemp)
+		}
+		payload = append(payload, `,"plan":`...)
+		payload = appendPlanJSON(payload, *entry.Plan)
+		payload = append(payload, '}')
+	} else {
+		payload, err = json.Marshal(entry)
+		if err != nil {
+			return nil, fmt.Errorf("marshal wal entry: %w", err)
+		}
 	}
 	frame := make([]byte, 12+len(payload))
 	binary.BigEndian.PutUint32(frame[0:4], walMagic)
@@ -447,13 +480,16 @@ func (p *PersistenceEngine) writeAndSyncBatch(wf *os.File, batch []*walTicket) e
 }
 
 func (p *PersistenceEngine) WriteSnapshot(snap DiskSnapshot) error {
-	if err := p.DrainAll(); err != nil {
-		return err
-	}
-
-	raw, err := json.Marshal(snap)
+	raw, err := marshalDiskSnapshotV3(snap)
 	if err != nil {
 		return fmt.Errorf("marshal snapshot: %w", err)
+	}
+	return p.WriteRawSnapshot(snap.Generation, snap.WalSeq, raw)
+}
+
+func (p *PersistenceEngine) WriteRawSnapshot(generation, walSeq uint64, raw []byte) error {
+	if err := p.DrainAll(); err != nil {
+		return err
 	}
 
 	tmpPath := p.snapshotPath() + ".tmp"
@@ -484,8 +520,8 @@ func (p *PersistenceEngine) WriteSnapshot(snap DiskSnapshot) error {
 	if err := p.resetWalFileLocked(); err != nil {
 		return err
 	}
-	p.syncedGen = snap.Generation
-	p.syncedSeq = snap.WalSeq
+	p.syncedGen = generation
+	p.syncedSeq = walSeq
 	p.syncCond.Broadcast()
 	return nil
 }
@@ -591,24 +627,348 @@ func appendPackagesV2JSON(buf []byte, pkgs []PackageVersion) []byte {
 	return buf
 }
 
-func appendCanonicalSnapshotDataV3(dst []byte, data SnapshotData) ([]byte, error) {
-	activeRaw, err := json.Marshal(data.ActiveTokens)
-	if err != nil {
-		return nil, err
-	}
-	usedRaw, err := json.Marshal(data.UsedTokens)
-	if err != nil {
-		return nil, err
-	}
-	plansRaw, err := json.Marshal(data.Plans)
-	if err != nil {
-		return nil, err
-	}
-	idempRaw, err := json.Marshal(data.IdempotencyRecords)
-	if err != nil {
-		return nil, err
-	}
+const jsonHexDigits = "0123456789abcdef"
 
+// appendJSONString writes an RFC 8259 JSON string matching Go's encoding/json.Marshal
+// byte-for-byte (including HTML <, >, & and U+2028/U+2029 escaping) without reflection or allocations.
+func appendJSONString(buf []byte, s string) []byte {
+	buf = append(buf, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if b >= 0x20 && b != '"' && b != '\\' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				buf = append(buf, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				buf = append(buf, '\\', b)
+			case '\b':
+				buf = append(buf, '\\', 'b')
+			case '\f':
+				buf = append(buf, '\\', 'f')
+			case '\n':
+				buf = append(buf, '\\', 'n')
+			case '\r':
+				buf = append(buf, '\\', 'r')
+			case '\t':
+				buf = append(buf, '\\', 't')
+			default:
+				buf = append(buf, '\\', 'u', '0', '0', jsonHexDigits[b>>4], jsonHexDigits[b&0xf])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				buf = append(buf, s[start:i]...)
+			}
+			buf = append(buf, `\ufffd`...)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				buf = append(buf, s[start:i]...)
+			}
+			buf = append(buf, `\u202`...)
+			buf = append(buf, jsonHexDigits[c&0xf])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		buf = append(buf, s[start:]...)
+	}
+	buf = append(buf, '"')
+	return buf
+}
+
+func appendActiveTokensJSON(buf []byte, tokens []ActiveTokenEntry) []byte {
+	if tokens == nil {
+		return append(buf, "null"...)
+	}
+	buf = append(buf, '[')
+	for i := range tokens {
+		at := &tokens[i]
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"token":`...)
+		buf = appendJSONString(buf, at.Token)
+		buf = append(buf, `,"kind":`...)
+		buf = appendJSONString(buf, string(at.Kind))
+		if at.TeamID != "" {
+			buf = append(buf, `,"team_id":`...)
+			buf = appendJSONString(buf, at.TeamID)
+		}
+		buf = append(buf, '}')
+	}
+	buf = append(buf, ']')
+	return buf
+}
+
+func appendUsedTokensJSON(buf []byte, tokens []string) []byte {
+	if tokens == nil {
+		return append(buf, "null"...)
+	}
+	buf = append(buf, '[')
+	for i, tok := range tokens {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONString(buf, tok)
+	}
+	buf = append(buf, ']')
+	return buf
+}
+
+func appendPlanJSON(buf []byte, p Plan) []byte {
+	buf = append(buf, `{"day":`...)
+	buf = strconv.AppendInt(buf, p.Day, 10)
+	buf = append(buf, `,"slots":`...)
+	buf = strconv.AppendInt(buf, int64(p.Slots), 10)
+	buf = append(buf, `,"upgrades":`...)
+	if p.Upgrades == nil {
+		return append(buf, "null}"...)
+	}
+	buf = append(buf, '[')
+	for i := range p.Upgrades {
+		u := &p.Upgrades[i]
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, u.DeploymentID...)
+		buf = append(buf, `","ecosystem":"`...)
+		buf = append(buf, u.Ecosystem...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, u.Package...)
+		buf = append(buf, `","version":"`...)
+		buf = append(buf, u.Version...)
+		buf = append(buf, `"}`...)
+	}
+	buf = append(buf, "]}"...)
+	return buf
+}
+
+func marshalPlanResponseJSON(p Plan) []byte {
+	buf := make([]byte, 0, 64+len(p.Upgrades)*128)
+	buf = append(buf, `{"plan":`...)
+	buf = appendPlanJSON(buf, p)
+	buf = append(buf, '}')
+	return buf
+}
+
+func appendPlansJSON(buf []byte, plans []Plan) []byte {
+	if plans == nil {
+		return append(buf, "null"...)
+	}
+	buf = append(buf, '[')
+	for i := range plans {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendPlanJSON(buf, plans[i])
+	}
+	buf = append(buf, ']')
+	return buf
+}
+
+func appendIdempotencyRecordJSON(buf []byte, r *IdempotencyRecord) []byte {
+	buf = append(buf, `{"caller_scope":`...)
+	buf = appendJSONString(buf, r.CallerScope)
+	buf = append(buf, `,"key":`...)
+	buf = appendJSONString(buf, r.Key)
+	buf = append(buf, `,"method":`...)
+	buf = appendJSONString(buf, r.Method)
+	buf = append(buf, `,"path":`...)
+	buf = appendJSONString(buf, r.Path)
+	buf = append(buf, `,"canonical_body":`...)
+	buf = appendJSONString(buf, r.CanonicalBody)
+	buf = append(buf, `,"status":`...)
+	buf = strconv.AppendInt(buf, int64(r.Status), 10)
+	buf = append(buf, `,"response_body":`...)
+	buf = appendJSONString(buf, r.ResponseBody)
+	buf = append(buf, '}')
+	return buf
+}
+
+func appendIdempotencyRecordsJSON(buf []byte, recs []IdempotencyRecord) []byte {
+	if recs == nil {
+		return append(buf, "null"...)
+	}
+	buf = append(buf, '[')
+	for i := range recs {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendIdempotencyRecordJSON(buf, &recs[i])
+	}
+	buf = append(buf, ']')
+	return buf
+}
+
+func estimateSnapshotDataV3Size(data SnapshotData) int {
+	n := 1024 + len(data.Teams)*96 + len(data.Yanks)*140 + len(data.Freezes)*120 +
+		len(data.Advisories)*320 + len(data.OpenExposures)*200 + len(data.ClosedSpans)*180
+	for i := range data.ActiveTokens {
+		n += 64 + len(data.ActiveTokens[i].Token)*2 + len(data.ActiveTokens[i].TeamID)
+	}
+	for _, tok := range data.UsedTokens {
+		n += 16 + len(tok)*2
+	}
+	for i := range data.Deployments {
+		n += 160 + len(data.Deployments[i].Packages)*112
+	}
+	for i := range data.DepHistories {
+		dh := &data.DepHistories[i]
+		n += 128 + len(dh.PriorConfigs)*80
+		for j := range dh.PriorScans {
+			n += 64 + len(dh.PriorScans[j].Packages)*112
+		}
+	}
+	for i := range data.Releases {
+		n += 160 + len(data.Releases[i].Requires)*128
+	}
+	for i := range data.Plans {
+		n += 64 + len(data.Plans[i].Upgrades)*144
+	}
+	for i := range data.IdempotencyRecords {
+		r := &data.IdempotencyRecords[i]
+		n += 160 + len(r.CallerScope) + len(r.Key)*2 + len(r.Path)*2 +
+			len(r.CanonicalBody)*2 + len(r.ResponseBody)*2
+	}
+	return n
+}
+
+func appendDeploymentV3JSON(buf []byte, d *Deployment) []byte {
+	buf = append(buf, `{"deployment_id":"`...)
+	buf = append(buf, d.DeploymentID...)
+	buf = append(buf, `","team_id":"`...)
+	buf = append(buf, d.TeamID...)
+	buf = append(buf, `","criticality":`...)
+	buf = strconv.AppendInt(buf, int64(d.Criticality), 10)
+	buf = append(buf, `,"windows":[`...)
+	for j, w := range d.Windows {
+		if j > 0 {
+			buf = append(buf, ',')
+		}
+		buf = strconv.AppendInt(buf, int64(w), 10)
+	}
+	buf = append(buf, `],"packages":`...)
+	buf = appendPackagesV2JSON(buf, d.Packages)
+	buf = append(buf, `,"last_scan_day":`...)
+	if d.LastScanDay == nil {
+		buf = append(buf, "null}"...)
+	} else {
+		buf = strconv.AppendInt(buf, *d.LastScanDay, 10)
+		buf = append(buf, '}')
+	}
+	return buf
+}
+
+func appendReleaseV3JSON(buf []byte, r *Release) []byte {
+	buf = append(buf, `{"ecosystem":"`...)
+	buf = append(buf, r.Ecosystem...)
+	buf = append(buf, `","package":"`...)
+	buf = append(buf, r.Package...)
+	buf = append(buf, `","version":"`...)
+	buf = append(buf, r.Version...)
+	buf = append(buf, `","day":`...)
+	buf = strconv.AppendInt(buf, r.Day, 10)
+	buf = append(buf, `,"requires":[`...)
+	for j := range r.Requires {
+		req := &r.Requires[j]
+		if j > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"package":"`...)
+		buf = append(buf, req.Package...)
+		buf = append(buf, `","range":`...)
+		buf = appendRangeJSON(buf, req.Range)
+		buf = append(buf, '}')
+	}
+	buf = append(buf, "]}"...)
+	return buf
+}
+
+func appendAdvisoryV3JSON(buf []byte, a *Advisory) []byte {
+	buf = append(buf, `{"advisory_id":"`...)
+	buf = append(buf, a.AdvisoryID...)
+	buf = append(buf, `","ecosystem":"`...)
+	buf = append(buf, a.Ecosystem...)
+	buf = append(buf, `","package":"`...)
+	buf = append(buf, a.Package...)
+	buf = append(buf, `","ranges":[`...)
+	for j, rng := range a.Ranges {
+		if j > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendRangeJSON(buf, rng)
+	}
+	buf = append(buf, `],"severity":`...)
+	buf = strconv.AppendInt(buf, int64(a.Severity), 10)
+	buf = append(buf, `,"likelihood":`...)
+	buf = strconv.AppendInt(buf, int64(a.Likelihood), 10)
+	buf = append(buf, `,"published_day":`...)
+	buf = strconv.AppendInt(buf, a.PublishedDay, 10)
+	buf = append(buf, `,"exploited_day":`...)
+	if a.ExploitedDay == nil {
+		buf = append(buf, "null}"...)
+	} else {
+		buf = strconv.AppendInt(buf, *a.ExploitedDay, 10)
+		buf = append(buf, '}')
+	}
+	return buf
+}
+
+func appendStoredExposureV3JSON(buf []byte, e *StoredExposure) []byte {
+	buf = append(buf, `{"deployment_id":"`...)
+	buf = append(buf, e.DeploymentID...)
+	buf = append(buf, `","advisory_id":"`...)
+	buf = append(buf, e.AdvisoryID...)
+	buf = append(buf, `","ecosystem":"`...)
+	buf = append(buf, e.Ecosystem...)
+	buf = append(buf, `","package":"`...)
+	buf = append(buf, e.Package...)
+	buf = append(buf, `","version":"`...)
+	buf = append(buf, e.Version...)
+	buf = append(buf, `","opened_day":`...)
+	buf = strconv.AppendInt(buf, e.OpenedDay, 10)
+	buf = append(buf, `,"fix_by":`...)
+	buf = strconv.AppendInt(buf, e.FixBy, 10)
+	buf = append(buf, '}')
+	return buf
+}
+
+func appendClosedSpanV3JSON(buf []byte, cs *ClosedExposureSpan) []byte {
+	buf = append(buf, `{"deployment_id":"`...)
+	buf = append(buf, cs.DeploymentID...)
+	buf = append(buf, `","advisory_id":"`...)
+	buf = append(buf, cs.AdvisoryID...)
+	buf = append(buf, `","start_day":`...)
+	buf = strconv.AppendInt(buf, cs.StartDay, 10)
+	buf = append(buf, `,"end_day":`...)
+	buf = strconv.AppendInt(buf, cs.EndDay, 10)
+	buf = append(buf, `,"opened_day":`...)
+	buf = strconv.AppendInt(buf, cs.OpenedDay, 10)
+	buf = append(buf, `,"fix_by":`...)
+	buf = strconv.AppendInt(buf, cs.FixBy, 10)
+	buf = append(buf, '}')
+	return buf
+}
+
+func appendCanonicalSnapshotDataV3(dst []byte, data SnapshotData) ([]byte, error) {
 	buf := dst
 
 	// teams
@@ -624,43 +984,23 @@ func appendCanonicalSnapshotDataV3(dst []byte, data SnapshotData) ([]byte, error
 
 	// active_tokens, used_tokens
 	buf = append(buf, `],"active_tokens":`...)
-	buf = append(buf, activeRaw...)
+	buf = appendActiveTokensJSON(buf, data.ActiveTokens)
 	buf = append(buf, `,"used_tokens":`...)
-	buf = append(buf, usedRaw...)
+	buf = appendUsedTokensJSON(buf, data.UsedTokens)
 
 	// deployments
 	buf = append(buf, `,"deployments":[`...)
-	for i, d := range data.Deployments {
+	for i := range data.Deployments {
 		if i > 0 {
 			buf = append(buf, ',')
 		}
-		buf = append(buf, `{"deployment_id":"`...)
-		buf = append(buf, d.DeploymentID...)
-		buf = append(buf, `","team_id":"`...)
-		buf = append(buf, d.TeamID...)
-		buf = append(buf, `","criticality":`...)
-		buf = strconv.AppendInt(buf, int64(d.Criticality), 10)
-		buf = append(buf, `,"windows":[`...)
-		for j, w := range d.Windows {
-			if j > 0 {
-				buf = append(buf, ',')
-			}
-			buf = strconv.AppendInt(buf, int64(w), 10)
-		}
-		buf = append(buf, `],"packages":`...)
-		buf = appendPackagesV2JSON(buf, d.Packages)
-		buf = append(buf, `,"last_scan_day":`...)
-		if d.LastScanDay == nil {
-			buf = append(buf, "null}"...)
-		} else {
-			buf = strconv.AppendInt(buf, *d.LastScanDay, 10)
-			buf = append(buf, '}')
-		}
+		buf = appendDeploymentV3JSON(buf, &data.Deployments[i])
 	}
 
 	// dep_histories
 	buf = append(buf, `],"dep_histories":[`...)
-	for i, dh := range data.DepHistories {
+	for i := range data.DepHistories {
+		dh := &data.DepHistories[i]
 		if i > 0 {
 			buf = append(buf, ',')
 		}
@@ -687,7 +1027,8 @@ func appendCanonicalSnapshotDataV3(dst []byte, data SnapshotData) ([]byte, error
 			buf = append(buf, "]}"...)
 		}
 		buf = append(buf, `],"prior_scans":[`...)
-		for j, sc := range dh.PriorScans {
+		for j := range dh.PriorScans {
+			sc := &dh.PriorScans[j]
 			if j > 0 {
 				buf = append(buf, ',')
 			}
@@ -702,30 +1043,11 @@ func appendCanonicalSnapshotDataV3(dst []byte, data SnapshotData) ([]byte, error
 
 	// releases (Stage 3: includes "requires")
 	buf = append(buf, `],"releases":[`...)
-	for i, r := range data.Releases {
+	for i := range data.Releases {
 		if i > 0 {
 			buf = append(buf, ',')
 		}
-		buf = append(buf, `{"ecosystem":"`...)
-		buf = append(buf, r.Ecosystem...)
-		buf = append(buf, `","package":"`...)
-		buf = append(buf, r.Package...)
-		buf = append(buf, `","version":"`...)
-		buf = append(buf, r.Version...)
-		buf = append(buf, `","day":`...)
-		buf = strconv.AppendInt(buf, r.Day, 10)
-		buf = append(buf, `,"requires":[`...)
-		for j, req := range r.Requires {
-			if j > 0 {
-				buf = append(buf, ',')
-			}
-			buf = append(buf, `{"package":"`...)
-			buf = append(buf, req.Package...)
-			buf = append(buf, `","range":`...)
-			buf = appendRangeJSON(buf, req.Range)
-			buf = append(buf, '}')
-		}
-		buf = append(buf, "]}"...)
+		buf = appendReleaseV3JSON(buf, &data.Releases[i])
 	}
 
 	// yanks
@@ -764,132 +1086,460 @@ func appendCanonicalSnapshotDataV3(dst []byte, data SnapshotData) ([]byte, error
 
 	// advisories
 	buf = append(buf, `],"advisories":[`...)
-	for i, a := range data.Advisories {
+	for i := range data.Advisories {
 		if i > 0 {
 			buf = append(buf, ',')
 		}
-		buf = append(buf, `{"advisory_id":"`...)
-		buf = append(buf, a.AdvisoryID...)
-		buf = append(buf, `","ecosystem":"`...)
-		buf = append(buf, a.Ecosystem...)
-		buf = append(buf, `","package":"`...)
-		buf = append(buf, a.Package...)
-		buf = append(buf, `","ranges":[`...)
-		for j, rng := range a.Ranges {
-			if j > 0 {
-				buf = append(buf, ',')
-			}
-			buf = appendRangeJSON(buf, rng)
-		}
-		buf = append(buf, `],"severity":`...)
-		buf = strconv.AppendInt(buf, int64(a.Severity), 10)
-		buf = append(buf, `,"likelihood":`...)
-		buf = strconv.AppendInt(buf, int64(a.Likelihood), 10)
-		buf = append(buf, `,"published_day":`...)
-		buf = strconv.AppendInt(buf, a.PublishedDay, 10)
-		buf = append(buf, `,"exploited_day":`...)
-		if a.ExploitedDay == nil {
-			buf = append(buf, "null}"...)
-		} else {
-			buf = strconv.AppendInt(buf, *a.ExploitedDay, 10)
-			buf = append(buf, '}')
-		}
+		buf = appendAdvisoryV3JSON(buf, &data.Advisories[i])
 	}
 
 	// open_exposures
 	buf = append(buf, `],"open_exposures":[`...)
 	for i := range data.OpenExposures {
-		e := &data.OpenExposures[i]
 		if i > 0 {
 			buf = append(buf, ',')
 		}
-		buf = append(buf, `{"deployment_id":"`...)
-		buf = append(buf, e.DeploymentID...)
-		buf = append(buf, `","advisory_id":"`...)
-		buf = append(buf, e.AdvisoryID...)
-		buf = append(buf, `","ecosystem":"`...)
-		buf = append(buf, e.Ecosystem...)
-		buf = append(buf, `","package":"`...)
-		buf = append(buf, e.Package...)
-		buf = append(buf, `","version":"`...)
-		buf = append(buf, e.Version...)
-		buf = append(buf, `","opened_day":`...)
-		buf = strconv.AppendInt(buf, e.OpenedDay, 10)
-		buf = append(buf, `,"fix_by":`...)
-		buf = strconv.AppendInt(buf, e.FixBy, 10)
-		buf = append(buf, '}')
+		buf = appendStoredExposureV3JSON(buf, &data.OpenExposures[i])
 	}
 
 	// closed_spans
 	buf = append(buf, `],"closed_spans":[`...)
 	for i := range data.ClosedSpans {
-		cs := &data.ClosedSpans[i]
 		if i > 0 {
 			buf = append(buf, ',')
 		}
-		buf = append(buf, `{"deployment_id":"`...)
-		buf = append(buf, cs.DeploymentID...)
-		buf = append(buf, `","advisory_id":"`...)
-		buf = append(buf, cs.AdvisoryID...)
-		buf = append(buf, `","start_day":`...)
-		buf = strconv.AppendInt(buf, cs.StartDay, 10)
-		buf = append(buf, `,"end_day":`...)
-		buf = strconv.AppendInt(buf, cs.EndDay, 10)
-		buf = append(buf, `,"opened_day":`...)
-		buf = strconv.AppendInt(buf, cs.OpenedDay, 10)
-		buf = append(buf, `,"fix_by":`...)
-		buf = strconv.AppendInt(buf, cs.FixBy, 10)
-		buf = append(buf, '}')
+		buf = appendClosedSpanV3JSON(buf, &data.ClosedSpans[i])
 	}
 
 	// plans, highest_accepted_day, min_as_of_day, idempotency_records
 	buf = append(buf, `],"plans":`...)
-	buf = append(buf, plansRaw...)
+	buf = appendPlansJSON(buf, data.Plans)
 	buf = append(buf, `,"highest_accepted_day":`...)
 	buf = strconv.AppendInt(buf, data.HighestAcceptedDay, 10)
 	buf = append(buf, `,"min_as_of_day":`...)
 	buf = strconv.AppendInt(buf, data.MinAsOfDay, 10)
 	buf = append(buf, `,"idempotency_records":`...)
-	buf = append(buf, idempRaw...)
+	buf = appendIdempotencyRecordsJSON(buf, data.IdempotencyRecords)
 	buf = append(buf, '}')
 
 	return buf, nil
 }
 
-// MarshalExportDocument builds a signed/sealed Stage 3 ExportEnvelope in one zero-copy buffer.
-func MarshalExportDocument(data SnapshotData) ([]byte, error) {
-	estSize := 1024 + len(data.Teams)*48 + len(data.Deployments)*2400 +
-		len(data.Releases)*160 + len(data.Yanks)*100 + len(data.Freezes)*80 +
-		len(data.Advisories)*260 + len(data.OpenExposures)*240 +
-		len(data.ClosedSpans)*160 + len(data.IdempotencyRecords)*300
-	buf := make([]byte, 0, estSize)
+func estimateStateV3SizeLocked(st *StoreState) int {
+	n := 1024 + len(st.teams)*96 + len(st.yankedByCanon)*140 + len(st.allFreezes)*120 +
+		len(st.advisories)*320 + st.openExposuresCount*200 + len(st.closedSpans)*180
+	for tok, c := range st.activeTokens {
+		n += 64 + len(tok)*2 + len(c.TeamID)
+	}
+	for tok := range st.usedTokens {
+		n += 16 + len(tok)*2
+	}
+	for id, d := range st.deployments {
+		n += 288 + len(d.Packages)*112 + len(st.depConfigHist[id])*80
+		scans := st.depScanHist[id]
+		if len(scans) > 1 {
+			for j := 0; j < len(scans)-1; j++ {
+				n += 64 + len(scans[j].Packages)*112
+			}
+		}
+	}
+	for _, pr := range st.releasesByCanon {
+		n += 160 + len(pr.Requires)*128
+	}
+	for _, p := range st.plansByDay {
+		n += 64 + len(p.Upgrades)*144
+	}
+	for _, r := range st.idempotency {
+		n += 160 + len(r.CallerScope) + len(r.Key)*2 + len(r.Path)*2 +
+			len(r.CanonicalBody)*2 + len(r.ResponseBody)*2
+	}
+	return n
+}
 
-	buf = append(buf, `{"format":"`...)
-	buf = append(buf, exportFormatTagV3...)
-	buf = append(buf, `","format_version":`...)
-	buf = strconv.AppendInt(buf, exportFormatVerV3, 10)
-	buf = append(buf, `,"sha256":"`...)
-	shaOffset := len(buf)
-	buf = append(buf, "0000000000000000000000000000000000000000000000000000000000000000"...)
-	buf = append(buf, `","data":`...)
-	dataStart := len(buf)
+// appendCanonicalStateV3Locked streams byte-identical v3 SnapshotData JSON directly from StoreState
+// without deep-cloning deployments, releases, advisories, plans, or 54,000 StoredExposures.
+// Caller must hold Store.mu.RLock() or Store.mu.Lock().
+func appendCanonicalStateV3Locked(dst []byte, st *StoreState) []byte {
+	buf := dst
 
+	// teams
+	teams := make([]Team, 0, len(st.teams))
+	for _, t := range st.teams {
+		teams = append(teams, t)
+	}
+	slices.SortFunc(teams, func(a, b Team) int {
+		return cmp.Compare(a.TeamID, b.TeamID)
+	})
+	buf = append(buf, `{"teams":[`...)
+	for i, t := range teams {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"team_id":"`...)
+		buf = append(buf, t.TeamID...)
+		buf = append(buf, `"}`...)
+	}
+
+	// active_tokens, used_tokens
+	activeTokens := make([]ActiveTokenEntry, 0, len(st.activeTokens))
+	for tok, c := range st.activeTokens {
+		activeTokens = append(activeTokens, ActiveTokenEntry{
+			Token:  tok,
+			Kind:   c.Kind,
+			TeamID: c.TeamID,
+		})
+	}
+	slices.SortFunc(activeTokens, func(a, b ActiveTokenEntry) int {
+		return cmp.Compare(a.Token, b.Token)
+	})
+	usedTokens := make([]string, 0, len(st.usedTokens))
+	for tok := range st.usedTokens {
+		usedTokens = append(usedTokens, tok)
+	}
+	slices.Sort(usedTokens)
+
+	buf = append(buf, `],"active_tokens":`...)
+	buf = appendActiveTokensJSON(buf, activeTokens)
+	buf = append(buf, `,"used_tokens":`...)
+	buf = appendUsedTokensJSON(buf, usedTokens)
+
+	depIDs := st.sortedDeploymentIDsLocked()
+
+	// deployments
+	buf = append(buf, `,"deployments":[`...)
+	for i, depID := range depIDs {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendDeploymentV3JSON(buf, st.deployments[depID])
+	}
+
+	// dep_histories
+	buf = append(buf, `],"dep_histories":[`...)
+	for i, depID := range depIDs {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		srcCfgs := st.depConfigHist[depID]
+		var curCfgDay int64
+		priorCfgCount := 0
+		if len(srcCfgs) > 0 {
+			curCfgDay = srcCfgs[len(srcCfgs)-1].Day
+			priorCfgCount = len(srcCfgs) - 1
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, depID...)
+		buf = append(buf, `","current_config_day":`...)
+		buf = strconv.AppendInt(buf, curCfgDay, 10)
+		buf = append(buf, `,"prior_configs":[`...)
+		for j := 0; j < priorCfgCount; j++ {
+			c := &srcCfgs[j]
+			if j > 0 {
+				buf = append(buf, ',')
+			}
+			buf = append(buf, `{"day":`...)
+			buf = strconv.AppendInt(buf, c.Day, 10)
+			buf = append(buf, `,"criticality":`...)
+			buf = strconv.AppendInt(buf, int64(c.Criticality), 10)
+			buf = append(buf, `,"windows":[`...)
+			for k, w := range c.Windows {
+				if k > 0 {
+					buf = append(buf, ',')
+				}
+				buf = strconv.AppendInt(buf, int64(w), 10)
+			}
+			buf = append(buf, "]}"...)
+		}
+		buf = append(buf, `],"prior_scans":[`...)
+		srcScans := st.depScanHist[depID]
+		if len(srcScans) > 1 {
+			for j := 0; j < len(srcScans)-1; j++ {
+				sc := srcScans[j]
+				if j > 0 {
+					buf = append(buf, ',')
+				}
+				buf = append(buf, `{"day":`...)
+				buf = strconv.AppendInt(buf, sc.Day, 10)
+				buf = append(buf, `,"packages":`...)
+				buf = appendPackagesV2JSON(buf, sc.Packages)
+				buf = append(buf, '}')
+			}
+		}
+		buf = append(buf, "]}"...)
+	}
+
+	// releases (shallow header sort, zero Requirement/VersionRange heap clones)
+	releases := make([]Release, 0, len(st.releasesByCanon))
+	for _, pr := range st.releasesByCanon {
+		releases = append(releases, pr.Release)
+	}
+	slices.SortFunc(releases, func(a, b Release) int {
+		if c := cmp.Compare(a.Ecosystem, b.Ecosystem); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Package, b.Package); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Version, b.Version)
+	})
+	buf = append(buf, `],"releases":[`...)
+	for i := range releases {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendReleaseV3JSON(buf, &releases[i])
+	}
+
+	// yanks
+	yanks := make([]Yank, 0, len(st.yankedByCanon))
+	for _, y := range st.yankedByCanon {
+		yanks = append(yanks, y)
+	}
+	slices.SortFunc(yanks, func(a, b Yank) int {
+		if c := cmp.Compare(a.Ecosystem, b.Ecosystem); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Package, b.Package); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Version, b.Version)
+	})
+	buf = append(buf, `],"yanks":[`...)
+	for i, y := range yanks {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"ecosystem":"`...)
+		buf = append(buf, y.Ecosystem...)
+		buf = append(buf, `","package":"`...)
+		buf = append(buf, y.Package...)
+		buf = append(buf, `","version":"`...)
+		buf = append(buf, y.Version...)
+		buf = append(buf, `","day":`...)
+		buf = strconv.AppendInt(buf, y.Day, 10)
+		buf = append(buf, '}')
+	}
+
+	// freezes
+	buf = append(buf, `],"freezes":[`...)
+	for i, f := range st.allFreezes {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"deployment_id":"`...)
+		buf = append(buf, f.DeploymentID...)
+		buf = append(buf, `","from":`...)
+		buf = strconv.AppendInt(buf, f.From, 10)
+		buf = append(buf, `,"until":`...)
+		buf = strconv.AppendInt(buf, f.Until, 10)
+		buf = append(buf, `,"day":`...)
+		buf = strconv.AppendInt(buf, f.Day, 10)
+		buf = append(buf, '}')
+	}
+
+	// advisories (pointer sort, zero Advisory.Clone)
+	advPtrs := make([]*AdvisoryEntry, 0, len(st.advisories))
+	for _, a := range st.advisories {
+		advPtrs = append(advPtrs, a)
+	}
+	slices.SortFunc(advPtrs, func(a, b *AdvisoryEntry) int {
+		return cmp.Compare(a.AdvisoryID, b.AdvisoryID)
+	})
+	buf = append(buf, `],"advisories":[`...)
+	for i, a := range advPtrs {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendAdvisoryV3JSON(buf, &a.Advisory)
+	}
+
+	// open_exposures (walk sorted deployments, sort only per-deployment advisories in L1 cache)
+	buf = append(buf, `],"open_exposures":[`...)
+	expScratch := make([]*openExpEntry, 0, 256)
+	wroteExp := false
+	for _, depID := range depIDs {
+		depExps := st.openExposuresByDep[depID]
+		if len(depExps) == 0 {
+			continue
+		}
+		expScratch = expScratch[:0]
+		for _, entry := range depExps {
+			expScratch = append(expScratch, entry)
+		}
+		if len(expScratch) > 1 {
+			slices.SortFunc(expScratch, func(a, b *openExpEntry) int {
+				return cmp.Compare(a.exp.AdvisoryID, b.exp.AdvisoryID)
+			})
+		}
+		for _, entry := range expScratch {
+			if wroteExp {
+				buf = append(buf, ',')
+			}
+			wroteExp = true
+			buf = appendStoredExposureV3JSON(buf, &entry.exp)
+		}
+	}
+
+	// closed_spans
+	buf = append(buf, `],"closed_spans":[`...)
+	if len(st.closedSpans) <= 1 {
+		for i := range st.closedSpans {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = appendClosedSpanV3JSON(buf, &st.closedSpans[i])
+		}
+	} else {
+		closedSpans := make([]ClosedExposureSpan, len(st.closedSpans))
+		copy(closedSpans, st.closedSpans)
+		slices.SortFunc(closedSpans, func(a, b ClosedExposureSpan) int {
+			if c := cmp.Compare(a.DeploymentID, b.DeploymentID); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.AdvisoryID, b.AdvisoryID); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.StartDay, b.StartDay)
+		})
+		for i := range closedSpans {
+			if i > 0 {
+				buf = append(buf, ',')
+			}
+			buf = appendClosedSpanV3JSON(buf, &closedSpans[i])
+		}
+	}
+
+	// plans (sort plan days, stream without cloning Upgrade slices)
+	planDays := make([]int64, 0, len(st.plansByDay))
+	for d := range st.plansByDay {
+		planDays = append(planDays, d)
+	}
+	slices.Sort(planDays)
+	buf = append(buf, `],"plans":[`...)
+	for i, d := range planDays {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendPlanJSON(buf, st.plansByDay[d])
+	}
+
+	buf = append(buf, `],"highest_accepted_day":`...)
+	buf = strconv.AppendInt(buf, st.highestAcceptedDay, 10)
+	buf = append(buf, `,"min_as_of_day":`...)
+	buf = strconv.AppendInt(buf, st.minAsOfDay, 10)
+
+	// idempotency_records
+	idemp := make([]IdempotencyRecord, 0, len(st.idempotency))
+	for _, r := range st.idempotency {
+		idemp = append(idemp, r)
+	}
+	slices.SortFunc(idemp, func(a, b IdempotencyRecord) int {
+		if c := cmp.Compare(a.CallerScope, b.CallerScope); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Key, b.Key)
+	})
+	buf = append(buf, `,"idempotency_records":`...)
+	buf = appendIdempotencyRecordsJSON(buf, idemp)
+	buf = append(buf, '}')
+
+	return buf
+}
+
+func marshalDiskSnapshotV3(snap DiskSnapshot) ([]byte, error) {
+	buf := make([]byte, 0, 128+estimateSnapshotDataV3Size(snap.Data))
+	buf = append(buf, `{"generation":`...)
+	buf = strconv.AppendUint(buf, snap.Generation, 10)
+	buf = append(buf, `,"wal_seq":`...)
+	buf = strconv.AppendUint(buf, snap.WalSeq, 10)
+	buf = append(buf, `,"data":`...)
 	var err error
-	buf, err = appendCanonicalSnapshotDataV3(buf, data)
+	buf, err = appendCanonicalSnapshotDataV3(buf, snap.Data)
 	if err != nil {
 		return nil, err
 	}
-	dataEnd := len(buf)
 	buf = append(buf, '}')
+	return buf, nil
+}
 
+func marshalDiskSnapshotFromStateLocked(generation, walSeq uint64, st *StoreState) []byte {
+	buf := make([]byte, 0, 128+estimateStateV3SizeLocked(st))
+	buf = append(buf, `{"generation":`...)
+	buf = strconv.AppendUint(buf, generation, 10)
+	buf = append(buf, `,"wal_seq":`...)
+	buf = strconv.AppendUint(buf, walSeq, 10)
+	buf = append(buf, `,"data":`...)
+	buf = appendCanonicalStateV3Locked(buf, st)
+	buf = append(buf, '}')
+	return buf
+}
+
+var flateBestSpeedPool = sync.Pool{
+	New: func() any {
+		w, _ := flate.NewWriter(nil, flate.BestSpeed)
+		return w
+	},
+}
+
+func compressAndWrapExportV3(canonicalRaw []byte) ([]byte, error) {
 	h := sha256.New()
 	_, _ = h.Write([]byte(exportChecksumPrefV3))
-	_, _ = h.Write(buf[dataStart:dataEnd])
+	_, _ = h.Write(canonicalRaw)
 	var sum [32]byte
 	h.Sum(sum[:0])
-	hex.Encode(buf[shaOffset:shaOffset+64], sum[:])
+	var hexSum [64]byte
+	hex.Encode(hexSum[:], sum[:])
 
-	return buf, nil
+	var zBuf bytes.Buffer
+	zBuf.Grow(len(canonicalRaw)/8 + 512)
+	fw := flateBestSpeedPool.Get().(*flate.Writer)
+	fw.Reset(&zBuf)
+	if _, err := fw.Write(canonicalRaw); err != nil {
+		flateBestSpeedPool.Put(fw)
+		return nil, err
+	}
+	if err := fw.Close(); err != nil {
+		flateBestSpeedPool.Put(fw)
+		return nil, err
+	}
+	flateBestSpeedPool.Put(fw)
+
+	compBytes := zBuf.Bytes()
+	b64Len := base64.StdEncoding.EncodedLen(len(compBytes))
+	out := make([]byte, 0, 160+b64Len)
+	out = append(out, `{"format":"`...)
+	out = append(out, exportFormatTagV3...)
+	out = append(out, `","format_version":`...)
+	out = strconv.AppendInt(out, exportFormatVerV3, 10)
+	out = append(out, `,"sha256":"`...)
+	out = append(out, hexSum[:]...)
+	out = append(out, `","payload_z":"`...)
+	b64Off := len(out)
+	out = out[:b64Off+b64Len]
+	base64.StdEncoding.Encode(out[b64Off:b64Off+b64Len], compBytes)
+	out = append(out, `"}`...)
+	return out, nil
+}
+
+// MarshalExportDocument builds a signed/sealed Stage 3 ExportEnvelope in one compact JSON document.
+func MarshalExportDocument(data SnapshotData) ([]byte, error) {
+	estSize := estimateSnapshotDataV3Size(data)
+	canonicalRaw, err := appendCanonicalSnapshotDataV3(make([]byte, 0, estSize), data)
+	if err != nil {
+		return nil, err
+	}
+	return compressAndWrapExportV3(canonicalRaw)
+}
+
+func buildCanonicalStateIntoLocked(dst []byte, st *StoreState) []byte {
+	estSize := estimateStateV3SizeLocked(st)
+	var buf []byte
+	if cap(dst) >= estSize {
+		buf = dst[:0]
+	} else {
+		buf = make([]byte, 0, estSize)
+	}
+	return appendCanonicalStateV3Locked(buf, st)
 }
 
 // ParseAndVerifyImportDocument accepts Stage 3, Stage 2, and Stage 1 exports,
@@ -900,6 +1550,58 @@ func ParseAndVerifyImportDocument(raw []byte) (SnapshotData, error) {
 	if err != nil {
 		return SnapshotData{}, err
 	}
+	if val.Kind != JObject {
+		return SnapshotData{}, fmt.Errorf("expected JSON object")
+	}
+	if _, hasPayloadZ := val.Obj["payload_z"]; hasPayloadZ {
+		obj, err := val.RequireObject("format", "format_version", "sha256", "payload_z")
+		if err != nil {
+			return SnapshotData{}, err
+		}
+		format, err := GetRequiredString(obj, "format")
+		if err != nil || format != exportFormatTagV3 {
+			return SnapshotData{}, fmt.Errorf("invalid export format")
+		}
+		ver, err := GetRequiredInt64(obj, "format_version", 3, 3)
+		if err != nil || ver != exportFormatVerV3 {
+			return SnapshotData{}, fmt.Errorf("invalid export format_version")
+		}
+		gotSha, err := GetRequiredString(obj, "sha256")
+		if err != nil || len(gotSha) != 64 {
+			return SnapshotData{}, fmt.Errorf("invalid export checksum")
+		}
+		payloadZ, err := GetRequiredString(obj, "payload_z")
+		if err != nil || len(payloadZ) == 0 || len(payloadZ)%4 != 0 {
+			return SnapshotData{}, fmt.Errorf("invalid export payload_z")
+		}
+		compBytes, err := base64.StdEncoding.DecodeString(payloadZ)
+		if err != nil || base64.StdEncoding.EncodeToString(compBytes) != payloadZ {
+			return SnapshotData{}, fmt.Errorf("invalid base64 in export payload_z")
+		}
+		fr := flate.NewReader(bytes.NewReader(compBytes))
+		canonicalRaw, readErr := io.ReadAll(io.LimitReader(fr, maxImportBodyBytes+1))
+		closeErr := fr.Close()
+		if readErr != nil || closeErr != nil || int64(len(canonicalRaw)) > maxImportBodyBytes {
+			return SnapshotData{}, fmt.Errorf("corrupt compressed export payload")
+		}
+		h := sha256.New()
+		_, _ = h.Write([]byte(exportChecksumPrefV3))
+		_, _ = h.Write(canonicalRaw)
+		expectedSha := hex.EncodeToString(h.Sum(nil))
+		if subtle.ConstantTimeCompare([]byte(gotSha), []byte(expectedSha)) != 1 {
+			return SnapshotData{}, fmt.Errorf("stage-3 export checksum mismatch")
+		}
+		var parsedData SnapshotData
+		if err := json.Unmarshal(canonicalRaw, &parsedData); err != nil {
+			return SnapshotData{}, fmt.Errorf("invalid stage-3 snapshot payload: %w", err)
+		}
+		reCanonical, err := appendCanonicalSnapshotDataV3(make([]byte, 0, len(canonicalRaw)+64), parsedData)
+		if err != nil || !bytes.Equal(reCanonical, canonicalRaw) {
+			return SnapshotData{}, fmt.Errorf("non-canonical stage-3 snapshot payload")
+		}
+		return parsedData, nil
+	}
+
 	obj, err := val.RequireObject("format", "format_version", "sha256", "data")
 	if err != nil {
 		return SnapshotData{}, err
@@ -927,9 +1629,7 @@ func ParseAndVerifyImportDocument(raw []byte) (SnapshotData, error) {
 		if err != nil {
 			return SnapshotData{}, err
 		}
-		estSize := 1024 + len(parsedData.Teams)*32 + len(parsedData.Deployments)*1800 +
-			len(parsedData.Releases)*140 + len(parsedData.Advisories)*200 +
-			len(parsedData.OpenExposures)*192 + len(parsedData.ClosedSpans)*140
+		estSize := estimateSnapshotDataV3Size(parsedData)
 		canonicalRaw, err := appendCanonicalSnapshotDataV3(make([]byte, 0, estSize), parsedData)
 		if err != nil {
 			return SnapshotData{}, err

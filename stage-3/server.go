@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -25,7 +26,9 @@ var digitsOnlyRe = regexp.MustCompile(`\A[0-9]{1,9}\z`)
 
 // Server implements http.Handler for the Stage 3 Exposure API.
 type Server struct {
-	store *Store
+	store     *Store
+	exportMu  sync.Mutex
+	exportBuf []byte
 }
 
 func NewServer(store *Store) *Server {
@@ -50,6 +53,7 @@ func marshalErrorJSON(code, msg string) []byte {
 
 func writeJSONBytes(w http.ResponseWriter, status int, body []byte) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
 	_, _ = w.Write(body)
 }
@@ -67,11 +71,16 @@ type txOutcome struct {
 }
 
 func (s *Server) finishTx(w http.ResponseWriter, out txOutcome) {
+	var shouldCompact bool
+	var compactGen uint64
 	if out.ticket != nil {
-		if err := s.store.flushStagedWal(out.ticket); err != nil {
+		sc, err := s.store.flushStagedWal(out.ticket)
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return
 		}
+		shouldCompact = sc
+		compactGen = out.ticket.gen
 	} else if out.waitGen > 0 || out.waitSeq > 0 {
 		if err := s.store.persist.WaitSynced(out.waitGen, out.waitSeq); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
@@ -79,6 +88,12 @@ func (s *Server) finishTx(w http.ResponseWriter, out txOutcome) {
 		}
 	}
 	writeJSONBytes(w, out.status, out.body)
+	if shouldCompact {
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		s.store.compactWalIfNeeded(compactGen)
+	}
 }
 
 func errOutcome(status int, code, msg string) txOutcome {
@@ -526,12 +541,8 @@ func (s *Server) handleTestReset(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
 			return false
 		}
-		diskSnap := DiskSnapshot{
-			Generation: nextGen,
-			WalSeq:     0,
-			Data:       newState.toSnapshotData(),
-		}
-		if err := s.store.persist.WriteSnapshot(diskSnap); err != nil {
+		rawSnap := marshalDiskSnapshotFromStateLocked(nextGen, 0, newState)
+		if err := s.store.persist.WriteRawSnapshot(nextGen, 0, rawSnap); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return false
 		}
@@ -542,21 +553,27 @@ func (s *Server) handleTestReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runtime.GC()
+	if s.exportMu.TryLock() {
+		if cap(s.exportBuf) < 24*1024*1024 {
+			s.exportBuf = make([]byte, 0, 24*1024*1024)
+		}
+		s.exportMu.Unlock()
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleTestExport(w http.ResponseWriter, _ *http.Request) {
-	s.store.mu.RLock()
-	snapData := s.store.state.toSnapshotData()
-	waitGen, waitSeq := s.store.state.generation, s.store.state.walSeq
-	s.store.mu.RUnlock()
-
-	if err := s.store.persist.WaitSynced(waitGen, waitSeq); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
+	var (
+		doc              []byte
+		waitGen, waitSeq uint64
+	)
+	if s.exportMu.TryLock() {
+		doc, waitGen, waitSeq, s.exportBuf = s.store.ExportDocumentWithScratch(s.exportBuf)
+		s.exportMu.Unlock()
+	} else {
+		doc, waitGen, waitSeq = s.store.ExportDocument()
 	}
-	doc, err := MarshalExportDocument(snapData)
-	if err != nil {
+	if err := s.store.persist.WaitSynced(waitGen, waitSeq); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
@@ -585,12 +602,8 @@ func (s *Server) handleTestImport(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
 			return false
 		}
-		diskSnap := DiskSnapshot{
-			Generation: nextGen,
-			WalSeq:     0,
-			Data:       newState.toSnapshotData(),
-		}
-		if err := s.store.persist.WriteSnapshot(diskSnap); err != nil {
+		rawSnap := marshalDiskSnapshotFromStateLocked(nextGen, 0, newState)
+		if err := s.store.persist.WriteRawSnapshot(nextGen, 0, rawSnap); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", err.Error())
 			return false
 		}
@@ -1629,41 +1642,61 @@ func (s *Server) handleGetExposures(w http.ResponseWriter, r *http.Request) {
 			curVer    string
 		}
 
-		capHint := len(s.store.state.openExposures)
+		capHint := limit + 1
 		if hasAsOf {
-			capHint += len(s.store.state.closedSpans)
-		}
-		if hasFilterDep && capHint > 128 {
-			capHint = 128
+			capHint = s.store.state.openExposuresCount + len(s.store.state.closedSpans)
+			if hasFilterDep && capHint > 256 {
+				capHint = 256
+			}
 		}
 		matches := make([]expMatch, 0, capHint)
 
 		if !hasAsOf {
-			for _, exp := range s.store.state.openExposures {
-				if hasFilterDep {
-					if exp.DeploymentID != filterDepID {
-						continue
-					}
-				} else if caller.Kind == CallerTeam {
-					if s.store.state.deployments[exp.DeploymentID].TeamID != caller.TeamID {
-						continue
-					}
-				}
-				if hasEcoFilter && exp.Ecosystem != filterEco {
+			var scanDepIDs []string
+			if hasFilterDep {
+				scanDepIDs = []string{filterDepID}
+			} else {
+				scanDepIDs = s.store.state.sortedDeploymentIDsLocked()
+			}
+			for _, depID := range scanDepIDs {
+				if hasAfter && depID < afterDep {
 					continue
 				}
-				if hasAfter {
-					if exp.DeploymentID < afterDep || (exp.DeploymentID == afterDep && exp.AdvisoryID <= afterAdv) {
+				if !hasFilterDep && caller.Kind == CallerTeam {
+					if dep := s.store.state.deployments[depID]; dep == nil || dep.TeamID != caller.TeamID {
 						continue
 					}
 				}
-				matches = append(matches, expMatch{
-					depID:     exp.DeploymentID,
-					advID:     exp.AdvisoryID,
-					openedDay: exp.OpenedDay,
-					fixBy:     exp.FixBy,
-					curVer:    exp.Version,
-				})
+				depExps := s.store.state.openExposuresByDep[depID]
+				if len(depExps) == 0 {
+					continue
+				}
+				startIdx := len(matches)
+				for _, entry := range depExps {
+					exp := &entry.exp
+					if hasEcoFilter && exp.Ecosystem != filterEco {
+						continue
+					}
+					if hasAfter && depID == afterDep && exp.AdvisoryID <= afterAdv {
+						continue
+					}
+					matches = append(matches, expMatch{
+						depID:     exp.DeploymentID,
+						advID:     exp.AdvisoryID,
+						openedDay: exp.OpenedDay,
+						fixBy:     exp.FixBy,
+						curVer:    exp.Version,
+					})
+				}
+				depSlice := matches[startIdx:]
+				if len(depSlice) > 1 {
+					slices.SortFunc(depSlice, func(a, b expMatch) int {
+						return cmp.Compare(a.advID, b.advID)
+					})
+				}
+				if len(matches) > limit {
+					break
+				}
 			}
 		} else {
 			addHistMatch := func(depID, advID, eco string, openedDay, fixBy int64) {
@@ -1700,19 +1733,46 @@ func (s *Server) handleGetExposures(w http.ResponseWriter, r *http.Request) {
 					addHistMatch(cs.DeploymentID, cs.AdvisoryID, adv.Ecosystem, cs.OpenedDay, cs.FixBy)
 				}
 			}
-			for _, exp := range s.store.state.openExposures {
-				if exp.startDay <= asOfDay {
-					addHistMatch(exp.DeploymentID, exp.AdvisoryID, exp.Ecosystem, exp.OpenedDay, exp.FixBy)
+			var scanDepIDs []string
+			if hasFilterDep {
+				scanDepIDs = []string{filterDepID}
+			} else {
+				scanDepIDs = s.store.state.sortedDeploymentIDsLocked()
+			}
+			for _, depID := range scanDepIDs {
+				if hasAfter && depID < afterDep {
+					continue
+				}
+				if !hasFilterDep && caller.Kind == CallerTeam {
+					if dep := s.store.state.deployments[depID]; dep == nil || dep.TeamID != caller.TeamID {
+						continue
+					}
+				}
+				for _, entry := range s.store.state.openExposuresByDep[depID] {
+					exp := &entry.exp
+					if exp.startDay <= asOfDay {
+						if hasEcoFilter && exp.Ecosystem != filterEco {
+							continue
+						}
+						if hasAfter && depID == afterDep && exp.AdvisoryID <= afterAdv {
+							continue
+						}
+						matches = append(matches, expMatch{
+							depID:     exp.DeploymentID,
+							advID:     exp.AdvisoryID,
+							openedDay: exp.OpenedDay,
+							fixBy:     exp.FixBy,
+						})
+					}
 				}
 			}
+			slices.SortFunc(matches, func(a, b expMatch) int {
+				if c := cmp.Compare(a.depID, b.depID); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.advID, b.advID)
+			})
 		}
-
-		slices.SortFunc(matches, func(a, b expMatch) int {
-			if c := cmp.Compare(a.depID, b.depID); c != 0 {
-				return c
-			}
-			return cmp.Compare(a.advID, b.advID)
-		})
 
 		hasMore := false
 		if len(matches) > limit {
@@ -1862,9 +1922,7 @@ func (s *Server) handlePostPlans(w http.ResponseWriter, r *http.Request) {
 			Slots:    int(slots),
 			Upgrades: upgrades,
 		}
-		respBytes, _ := json.Marshal(struct {
-			Plan Plan `json:"plan"`
-		}{Plan: plan})
+		respBytes := marshalPlanResponseJSON(plan)
 
 		rec := IdempotencyRecord{
 			CallerScope:   caller.ScopeKey(),
@@ -1920,22 +1978,30 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 
 		if !hasAsOf {
 			targetDay = s.store.state.highestAcceptedDay
-			for _, exp := range s.store.state.openExposures {
-				openCount++
-				dep := s.store.state.deployments[exp.DeploymentID]
-				adv := s.store.state.advisories[exp.AdvisoryID]
-				if targetDay > exp.FixBy {
-					overdueCount++
+			for _, depID := range s.store.state.sortedDeploymentIDsLocked() {
+				depExps := s.store.state.openExposuresByDep[depID]
+				if len(depExps) == 0 {
+					continue
 				}
-				if adv.ExploitedDay != nil {
-					exploitedOpenCount++
+				crit := s.store.state.deployments[depID].Criticality
+				for _, entry := range depExps {
+					exp := &entry.exp
+					openCount++
+					adv := s.store.state.advisories[exp.AdvisoryID]
+					if targetDay > exp.FixBy {
+						overdueCount++
+					}
+					if adv.ExploitedDay != nil {
+						exploitedOpenCount++
+					}
+					totalRisk += ComputeExposureWeight(crit, adv.Severity, adv.ExploitedDay, exp.FixBy, targetDay)
 				}
-				totalRisk += ComputeExposureWeight(dep.Criticality, adv.Severity, adv.ExploitedDay, exp.FixBy, targetDay)
 			}
 		} else {
 			targetDay = asOfDay
-			critByDep := make(map[string]int, len(s.store.state.deployments))
-			for id := range s.store.state.deployments {
+			depIDs := s.store.state.sortedDeploymentIDsLocked()
+			critByDep := make(map[string]int, len(depIDs))
+			for _, id := range depIDs {
 				if cfg, okCfg := s.store.state.configAsOfLocked(id, targetDay); okCfg {
 					critByDep[id] = cfg.Criticality
 				}
@@ -1956,19 +2022,27 @@ func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
 				}
 				totalRisk += ComputeExposureWeight(critByDep[cs.DeploymentID], adv.Severity, adv.ExploitedDay, cs.FixBy, targetDay)
 			}
-			for _, exp := range s.store.state.openExposures {
-				if exp.startDay > targetDay {
+			for _, depID := range depIDs {
+				depExps := s.store.state.openExposuresByDep[depID]
+				if len(depExps) == 0 {
 					continue
 				}
-				openCount++
-				adv := s.store.state.advisories[exp.AdvisoryID]
-				if targetDay > exp.FixBy {
-					overdueCount++
+				crit := critByDep[depID]
+				for _, entry := range depExps {
+					exp := &entry.exp
+					if exp.startDay > targetDay {
+						continue
+					}
+					openCount++
+					adv := s.store.state.advisories[exp.AdvisoryID]
+					if targetDay > exp.FixBy {
+						overdueCount++
+					}
+					if adv.ExploitedDay != nil && *adv.ExploitedDay <= targetDay {
+						exploitedOpenCount++
+					}
+					totalRisk += ComputeExposureWeight(crit, adv.Severity, adv.ExploitedDay, exp.FixBy, targetDay)
 				}
-				if adv.ExploitedDay != nil && *adv.ExploitedDay <= targetDay {
-					exploitedOpenCount++
-				}
-				totalRisk += ComputeExposureWeight(critByDep[exp.DeploymentID], adv.Severity, adv.ExploitedDay, exp.FixBy, targetDay)
 			}
 		}
 

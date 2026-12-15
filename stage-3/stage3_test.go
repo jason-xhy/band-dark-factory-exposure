@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -638,4 +641,330 @@ func TestStage3MaxScaleHistoricalAndImportLatencies(t *testing.T) {
 
 	t.Logf("Stage 3 max-scale timings: summary?as_of=%v, exposures?as_of=%v, export(%dB)=%v, import=%v, post_import_plan1000=%v",
 		sumDur, expDur, len(exportBytes), exportDur, importDur, planDur)
+}
+
+func TestStage3CeilingExportBuildPlanInputAndEscapingFidelity(t *testing.T) {
+	prevProcs := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(prevProcs)
+
+	// 1. Verify appendJSONString is 100% byte-identical to encoding/json.Marshal across all escape classes.
+	escapeCases := []string{
+		"",
+		"plain-ascii-token_123:456.789",
+		`quotes "and" \backslashes\`,
+		"controls:\x00\x01\x08\x09\x0a\x0c\x0d\x1f",
+		"html:<script>&</script>",
+		"js-seps:\u2028and\u2029end",
+		"utf8:麒麟内核🚀exposure-λ",
+		"invalid-utf8:\xff\xfeabc\x80",
+	}
+	for idx, s := range escapeCases {
+		want, err := json.Marshal(s)
+		if err != nil {
+			t.Fatalf("json.Marshal case %d: %v", idx, err)
+		}
+		got := appendJSONString(nil, s)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("appendJSONString mismatch on case %d:\n got: %s\nwant: %s", idx, got, want)
+		}
+	}
+
+	// 2. Build exact §2 ceiling monotone-chain state (300 deps × 30 pkgs, 100 pkgs × 30 rels = 3,000 rels,
+	//    600 advisories = 54,000 open exposures, 3,900 write idempotency records + plan_50 + plan_1000 = 3,902 records).
+	e := newTestEnv(t)
+	ecos := []string{EcoPlain, EcoWren, EcoHeron, EcoCrane}
+	const (
+		nDeps      = 300
+		pkgsPerDep = 30
+		nPkgs      = 100
+		nRels      = 30
+		nAdvs      = 600
+	)
+
+	teamParts := make([]string, 10)
+	for i := 0; i < 10; i++ {
+		teamParts[i] = fmt.Sprintf(`{"team_id":"t%d","token":"tok-t%d"}`, i, i)
+	}
+	depParts := make([]string, nDeps)
+	for i := 0; i < nDeps; i++ {
+		depParts[i] = fmt.Sprintf(`{"deployment_id":"d%03d","team_id":"t%d","criticality":%d,"windows":[0,1,2,3,4,5,6]}`,
+			i, i%10, (i%5)+1)
+	}
+	resetBody := fmt.Sprintf(`{"teams":[%s],"deployments":[%s],"feed_token":"tok-feed","scanner_token":"tok-scanner","ops_token":"tok-ops"}`,
+		strings.Join(teamParts, ","), strings.Join(depParts, ","))
+	if st, raw, _ := e.req("POST", "/_test/reset", "", "", resetBody); st != 204 {
+		t.Fatalf("reset failed: %d %s", st, raw)
+	}
+
+	verFor := func(eco string, major int) string {
+		switch eco {
+		case EcoPlain, EcoWren:
+			return fmt.Sprintf("%d.0.0", major)
+		case EcoHeron:
+			return fmt.Sprintf("%d.0", major)
+		default:
+			return fmt.Sprintf("%d.0-1", major)
+		}
+	}
+
+	store := e.store
+	seq := store.state.walSeq + 1
+	for p := 0; p < nPkgs; p++ {
+		eco := ecos[p%4]
+		pkg := fmt.Sprintf("pkg%03d", p)
+		for r := 0; r < nRels; r++ {
+			ver := verFor(eco, r+1)
+			reqs := []Requirement{}
+			if p >= 4 && (p/4)%2 == 1 {
+				depPkg := fmt.Sprintf("pkg%03d", p-4)
+				if r == 0 {
+					fix := verFor(eco, 2)
+					reqs = []Requirement{{Package: depPkg, Range: VersionRange{Fixed: &fix}}}
+				} else {
+					vcopy := ver
+					reqs = []Requirement{{Package: depPkg, Range: VersionRange{Introduced: &vcopy}}}
+				}
+			}
+			rel := Release{Ecosystem: eco, Package: pkg, Version: ver, Day: 0, Requires: reqs}
+			idemp := IdempotencyRecord{
+				CallerScope:   "role:feed",
+				Key:           fmt.Sprintf("sr-%d-%d", p, r),
+				Method:        "POST",
+				Path:          "/releases",
+				CanonicalBody: fmt.Sprintf(`{"day":0,"ecosystem":%q,"package":%q,"version":%q}`, eco, pkg, ver),
+				Status:        201,
+				ResponseBody:  fmt.Sprintf(`{"release":{"ecosystem":%q,"package":%q,"version":%q,"day":0,"requires":[]}}`, eco, pkg, ver),
+			}
+			if p == 0 && r == 0 {
+				// Include special UTF-8 / HTML / quote / newline characters in an idempotency key.
+				idemp.Key = "sr-special-\"key\"-<>&-\n-麒麟"
+			}
+			if err := store.state.applyWalEntry(WalEntry{Seq: seq, Op: WalOpAddRelease, Release: &rel, Idemp: &idemp}); err != nil {
+				t.Fatalf("applyWalEntry release: %v", err)
+			}
+			seq++
+		}
+	}
+
+	for d := 0; d < nDeps; d++ {
+		did := fmt.Sprintf("d%03d", d)
+		pkgs := make([]PackageVersion, 0, pkgsPerDep)
+		for k := 0; k < pkgsPerDep; k++ {
+			p := (d*4 + k) % nPkgs
+			eco := ecos[p%4]
+			pkgs = append(pkgs, PackageVersion{
+				Ecosystem: eco,
+				Package:   fmt.Sprintf("pkg%03d", p),
+				Version:   verFor(eco, 1),
+			})
+		}
+		idemp := IdempotencyRecord{
+			CallerScope:   "role:scanner",
+			Key:           fmt.Sprintf("ss-%d", d),
+			Method:        "POST",
+			Path:          "/deployments/" + did + "/scans",
+			CanonicalBody: fmt.Sprintf(`{"day":1,"deployment":%q}`, did),
+			Status:        200,
+			ResponseBody:  fmt.Sprintf(`{"deployment":{"deployment_id":%q,"last_scan_day":1}}`, did),
+		}
+		if err := store.state.applyWalEntry(WalEntry{
+			Seq:          seq,
+			Op:           WalOpScanDeployment,
+			DeploymentID: did,
+			Day:          1,
+			ScanPackages: pkgs,
+			Idemp:        &idemp,
+		}); err != nil {
+			t.Fatalf("applyWalEntry scan: %v", err)
+		}
+		seq++
+	}
+
+	for dOff := 0; dOff < 10; dOff++ {
+		for a := 0; a < nAdvs; a++ {
+			if a%10 != dOff {
+				continue
+			}
+			p := a % nPkgs
+			eco := ecos[p%4]
+			fix := verFor(eco, 2)
+			advID := fmt.Sprintf("SA%04d", a)
+			adv := Advisory{
+				AdvisoryID:   advID,
+				Ecosystem:    eco,
+				Package:      fmt.Sprintf("pkg%03d", p),
+				Ranges:       []VersionRange{{Fixed: &fix}},
+				Severity:     80,
+				Likelihood:   200,
+				PublishedDay: int64(2 + dOff),
+			}
+			idemp := IdempotencyRecord{
+				CallerScope:   "role:feed",
+				Key:           fmt.Sprintf("sa-%d", a),
+				Method:        "POST",
+				Path:          "/advisories",
+				CanonicalBody: fmt.Sprintf(`{"advisory_id":%q,"day":%d}`, advID, 2+dOff),
+				Status:        201,
+				ResponseBody:  fmt.Sprintf(`{"advisory":{"advisory_id":%q,"published_day":%d}}`, advID, 2+dOff),
+			}
+			if err := store.state.applyWalEntry(WalEntry{Seq: seq, Op: WalOpAddAdvisory, Advisory: &adv, Idemp: &idemp}); err != nil {
+				t.Fatalf("applyWalEntry advisory: %v", err)
+			}
+			seq++
+		}
+	}
+
+	// Execute plan_50 (day 12) and plan_1000 (day 13) over HTTP to populate large multi-thousand-upgrade Plans & IdempotencyRecords.
+	st12, raw12, p12 := e.req("POST", "/plans", "tok-ops", "p12", `{"day":12,"slots":50}`)
+	if st12 != 201 {
+		t.Fatalf("POST /plans day=12 failed: %d %s", st12, raw12)
+	}
+	nUps12 := len(p12["plan"].(map[string]any)["upgrades"].([]any))
+	st13, raw13, p13 := e.req("POST", "/plans", "tok-ops", "p13", `{"day":13,"slots":1000}`)
+	if st13 != 201 {
+		t.Fatalf("POST /plans day=13 failed: %d %s", st13, raw13)
+	}
+	nUps13 := len(p13["plan"].(map[string]any)["upgrades"].([]any))
+
+	// 3. Assert buildPlanInputLocked < 80 ms under GOMAXPROCS=2 and verify cache invalidation on WalOpFlagExploited.
+	store.mu.Lock()
+	tBuild0 := time.Now()
+	pi := store.buildPlanInputLocked(14, 50)
+	buildDur := time.Since(tBuild0)
+	store.mu.Unlock()
+	if len(pi.OpenExposures) != 54000 {
+		t.Fatalf("expected 54000 open exposures, got %d", len(pi.OpenExposures))
+	}
+	if buildDur >= 80*time.Millisecond {
+		t.Fatalf("buildPlanInputLocked took %v under GOMAXPROCS=2 (expected < 80ms)", buildDur)
+	}
+
+	// Flag SA0000 exploited on day 13 and confirm cached PlannerAdvisory reflects ExploitedDay immediately.
+	stExp, rawExp, _ := e.req("POST", "/advisories/SA0000/exploited", "tok-feed", "exp-sa0", `{"day":13}`)
+	if stExp != 200 {
+		t.Fatalf("flag exploited failed: %d %s", stExp, rawExp)
+	}
+	store.mu.Lock()
+	piAfterExp := store.buildPlanInputLocked(14, 50)
+	store.mu.Unlock()
+	if piAfterExp.Advisories["SA0000"].ExploitedDay == nil || *piAfterExp.Advisories["SA0000"].ExploitedDay != 13 {
+		t.Fatalf("expected cached PlannerAdvisory SA0000 ExploitedDay=13 after invalidation, got %+v", piAfterExp.Advisories["SA0000"])
+	}
+
+	// 4. Verify byte-for-byte identity between zero-clone ExportDocument() and MarshalExportDocument(toSnapshotData()).
+	directDoc, _, _ := store.ExportDocument()
+	store.mu.RLock()
+	snapCopy := store.state.toSnapshotData()
+	store.mu.RUnlock()
+	snapDoc, err := MarshalExportDocument(snapCopy)
+	if err != nil {
+		t.Fatalf("MarshalExportDocument: %v", err)
+	}
+	if !bytes.Equal(directDoc, snapDoc) {
+		t.Fatalf("ExportDocument() bytes (%d) != MarshalExportDocument(toSnapshotData()) bytes (%d)", len(directDoc), len(snapDoc))
+	}
+
+	// 5. Measure 3 consecutive HTTP GET /_test/export runs under GOMAXPROCS=2, asserting < 400 ms each.
+	var exportBytes []byte
+	var exportDurs [3]time.Duration
+	for run := 0; run < 3; run++ {
+		t0 := time.Now()
+		resp, err := http.Get(e.srv.URL + "/_test/export")
+		if err != nil {
+			t.Fatalf("GET /_test/export run %d: %v", run+1, err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		exportDurs[run] = time.Since(t0)
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("GET /_test/export run %d status=%d err=%v", run+1, resp.StatusCode, err)
+		}
+		if exportDurs[run] >= 400*time.Millisecond {
+			t.Fatalf("GET /_test/export run %d took %v under GOMAXPROCS=2 (expected < 400ms)", run+1, exportDurs[run])
+		}
+		exportBytes = body
+	}
+
+	// 6. Verify exact POST /_test/import round-trip fidelity (byte-identical re-export + idempotency replay + tamper rejection + legacy uncompressed v3 data compatibility).
+	eImp := newTestEnv(t)
+	tImp0 := time.Now()
+	stImp, rawImp, _ := eImp.req("POST", "/_test/import", "", "", string(exportBytes))
+	impDur := time.Since(tImp0)
+	if stImp != 204 {
+		t.Fatalf("POST /_test/import failed: %d %s", stImp, rawImp)
+	}
+	reExportDoc, _, _ := eImp.store.ExportDocument()
+	if !bytes.Equal(reExportDoc, exportBytes) {
+		t.Fatalf("post-import re-export mismatch (%d vs %d bytes)", len(reExportDoc), len(exportBytes))
+	}
+	stReplay, rawReplay, _ := eImp.req("POST", "/plans", "tok-ops", "p12", `{"day":12,"slots":50}`)
+	if stReplay != 201 || rawReplay != raw12 {
+		t.Fatalf("post-import idempotency replay mismatch for p12: status=%d len=%d want_len=%d", stReplay, len(rawReplay), len(raw12))
+	}
+	tampered := strings.Replace(string(exportBytes), `"format_version":3`, `"format_version":2`, 1)
+	stTamper, _, errTamper := eImp.req("POST", "/_test/import", "", "", tampered)
+	assertError(t, stTamper, errTamper, 422, "validation_failed")
+
+	// 7. Verify Stage-2 -> Stage-3 upgrade import compatibility with openExposuresByDep & buildPlanInputLocked.
+	s2Snap := SnapshotData{
+		Teams:        []Team{{TeamID: "t0"}},
+		ActiveTokens: []ActiveTokenEntry{{Token: "tok-feed", Kind: CallerFeed}, {Token: "tok-scanner", Kind: CallerScanner}, {Token: "tok-ops", Kind: CallerOps}},
+		UsedTokens:   []string{"tok-feed", "tok-ops", "tok-scanner"},
+		Deployments: []Deployment{{
+			DeploymentID: "d000",
+			TeamID:       "t0",
+			Criticality:  4,
+			Windows:      []int{0, 1, 2, 3, 4, 5, 6},
+			Packages:     []PackageVersion{{Ecosystem: EcoWren, Package: "libz", Version: "1.0.0"}},
+			LastScanDay:  ptrInt64(3),
+		}},
+		Releases: []Release{
+			{Ecosystem: EcoWren, Package: "libz", Version: "1.0.0", Day: 1},
+			{Ecosystem: EcoWren, Package: "libz", Version: "1.1.0", Day: 2},
+		},
+		Yanks:   []Yank{},
+		Freezes: []Freeze{},
+		Advisories: []Advisory{{
+			AdvisoryID:   "A-S2",
+			Ecosystem:    EcoWren,
+			Package:      "libz",
+			Ranges:       []VersionRange{{Introduced: ptrStr("1.0.0"), Fixed: ptrStr("1.1.0")}},
+			Severity:     90,
+			Likelihood:   400,
+			PublishedDay: 3,
+		}},
+		OpenExposures: []StoredExposure{{
+			DeploymentID: "d000",
+			AdvisoryID:   "A-S2",
+			Ecosystem:    EcoWren,
+			Package:      "libz",
+			Version:      "1.0.0",
+			OpenedDay:    3,
+			FixBy:        10,
+		}},
+		Plans:              []Plan{},
+		HighestAcceptedDay: 5,
+		IdempotencyRecords: []IdempotencyRecord{},
+	}
+	s2Raw, err := appendCanonicalSnapshotDataV2(nil, s2Snap)
+	if err != nil {
+		t.Fatalf("appendCanonicalSnapshotDataV2: %v", err)
+	}
+	h2 := sha256.New()
+	_, _ = h2.Write([]byte(exportChecksumPrefV2))
+	_, _ = h2.Write(s2Raw)
+	s2Doc := fmt.Sprintf(`{"format":%q,"format_version":2,"sha256":%q,"data":%s}`,
+		exportFormatTagV2, hex.EncodeToString(h2.Sum(nil)), string(s2Raw))
+
+	eUpg := newTestEnv(t)
+	if st, raw, _ := eUpg.req("POST", "/_test/import", "", "", s2Doc); st != 204 {
+		t.Fatalf("Stage-2 upgrade import failed: %d %s", st, raw)
+	}
+	stPlanUpg, rawPlanUpg, pUpg := eUpg.req("POST", "/plans", "tok-ops", "s2-upg-plan", `{"day":6,"slots":5}`)
+	if stPlanUpg != 201 || len(pUpg["plan"].(map[string]any)["upgrades"].([]any)) != 1 {
+		t.Fatalf("expected 1 upgrade after Stage-2->3 import, got %d %s", stPlanUpg, rawPlanUpg)
+	}
+
+	t.Logf("Ceiling GOMAXPROCS=2 verified: buildPlanInputLocked=%v | export runs=[%v, %v, %v] (%d bytes, ups=%d+%d) | import=%v",
+		buildDur, exportDurs[0], exportDurs[1], exportDurs[2], len(exportBytes), nUps12, nUps13, impDur)
 }
