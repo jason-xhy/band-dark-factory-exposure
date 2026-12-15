@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sort"
 )
@@ -87,6 +88,48 @@ func (d *PlannerDeployment) freezeAwareGap(day int64, maxLook int) int {
 	return maxLook
 }
 
+// patchableGaps2 computes the exact offsets (gap1, gap2) in [1, maxLook] of d's next
+// two patchable days (in window and not frozen) in O(|Freezes|) bitops + O(1) TrailingZeros64.
+func (d *PlannerDeployment) patchableGaps2(day int64, maxLook int) (int, int) {
+	wm := d.windowMask()
+	if wm == 0 {
+		return maxLook, maxLook
+	}
+	var frozenMask uint64 // maxLook <= 36 <= 62
+	limitDay := day + int64(maxLook)
+	for _, f := range d.Freezes {
+		if f.Until <= day || f.From > limitDay {
+			continue
+		}
+		lo := int(max(int64(1), f.From-day))
+		hi := int(min(int64(maxLook), f.Until-day))
+		if lo <= hi {
+			frozenMask |= ((uint64(1) << uint(hi-lo+1)) - 1) << uint(lo)
+		}
+	}
+	var winMask uint64
+	cur := uint((day + 1) % 7)
+	for w := uint(0); w < 7; w++ {
+		if (wm & (uint8(1) << w)) == 0 {
+			continue
+		}
+		first := int(1 + (w+7-cur)%7)
+		for k := first; k <= maxLook; k += 7 {
+			winMask |= uint64(1) << uint(k)
+		}
+	}
+	pm := winMask &^ frozenMask
+	if pm == 0 {
+		return maxLook, maxLook
+	}
+	g1 := bits.TrailingZeros64(pm)
+	pm2 := pm & (pm - 1)
+	if pm2 == 0 {
+		return g1, maxLook
+	}
+	return g1, bits.TrailingZeros64(pm2)
+}
+
 // PlannerAdvisory is a read-only snapshot of an active (non-withdrawn) advisory passed to ComputePlan.
 type PlannerAdvisory struct {
 	AdvisoryID   string
@@ -130,16 +173,17 @@ func (e *PlannerExposure) IsAccepted(day int64) bool {
 	return e.AcceptedUntil != nil && *e.AcceptedUntil >= day
 }
 
-// PlanInput contains a complete, read-only view of the Stage 3 fleet state for POST /plans.
+// PlanInput contains a complete, read-only view of the Stage 4 fleet state for POST /plans.
 type PlanInput struct {
 	Day             int64
 	Slots           int
 	Deployments     map[string]PlannerDeployment
 	Advisories      map[string]PlannerAdvisory
 	AdvisoriesByP   map[EcoPkg][]PlannerAdvisory
-	Releases        map[EcoPkg][]ParsedRelease       // sorted oldest to newest by ParsedVersion
-	ReleasesByCanon map[relCanonKey]ParsedRelease    // indexed by (eco, pkg, CanonKey) including yanked releases
+	Releases        map[EcoPkg][]ParsedRelease    // sorted oldest to newest by ParsedVersion
+	ReleasesByCanon map[relCanonKey]ParsedRelease // indexed by (eco, pkg, CanonKey) including yanked releases
 	OpenExposures   []PlannerExposure
+	TeamFailRate    map[string]float64 // optional empirical Bayesian failure rate per team_id
 }
 
 func (in *PlanInput) lookupReleaseByCanon(eco, pkg string, v Version) (ParsedRelease, bool) {
@@ -175,10 +219,8 @@ type sharedSlotKey struct {
 }
 
 // ComputePlan is the clean planner seam invoked by POST /plans.
-// Optimizer UI can replace or extend ComputePlan with a Stage 3 multi-day / submodular
-// dependency-aware policy while relying on ValidatePlan and ComputeBaselinePlan.
 func ComputePlan(in PlanInput) []Upgrade {
-	return computeOptimizedStage3Plan(in)
+	return computeOptimizedStage4Plan(in)
 }
 
 // CanAddSingleUpgradeRule3 checks whether adding the single upgrade (dep.DeploymentID, eco, pkg -> rel)
@@ -658,7 +700,7 @@ func ComputeBaselinePlan(in PlanInput) []Upgrade {
 			continue
 		}
 		adv, ok := in.Advisories[exp.AdvisoryID]
-		if !ok {
+		if !ok || adv.WithdrawnDay != nil {
 			continue
 		}
 		ep := EcoPkg{Ecosystem: exp.Ecosystem, Package: exp.Package}
@@ -1064,7 +1106,7 @@ func ValidatePlan(in PlanInput, upgrades []Upgrade) error {
 				continue
 			}
 			adv, ok := in.Advisories[exp.AdvisoryID]
-			if !ok {
+			if !ok || adv.WithdrawnDay != nil {
 				continue
 			}
 			deKey := depEco{dep: exp.DeploymentID, eco: exp.Ecosystem}

@@ -2159,6 +2159,94 @@ func (s *Store) buildPlanInputLocked(day int64, slots int) PlanInput {
 		}
 	}
 
+	var teamFailRate map[string]float64
+	if len(s.state.plansByDay) > 0 {
+		type teamStat struct{ att, fail int }
+		var stats map[string]teamStat
+		inspected := 0
+		for pDay := day - 1; pDay >= 0 && inspected < 30; pDay-- {
+			pl, ok := s.state.plansByDay[pDay]
+			if !ok || len(pl.Upgrades) == 0 {
+				continue
+			}
+			inspected++
+			if len(pl.Upgrades) > 512 {
+				continue
+			}
+			nU := len(pl.Upgrades)
+			landedFlags := make([]bool, nU)
+			landedCnt := 0
+			for i, u := range pl.Upgrades {
+				scans := s.state.depScanHist[u.DeploymentID]
+				if len(scans) == 0 {
+					continue
+				}
+				ep := EcoPkg{Ecosystem: u.Ecosystem, Package: u.Package}
+				var uPV Version
+				uParsed := false
+				for si := len(scans) - 1; si >= 0 && scans[si].Day >= pDay; si-- {
+					sc := scans[si]
+					sc.ensureIndexed(s.state.releasesByCanon)
+					rp, runs := sc.parsedByPkg[ep]
+					if !runs {
+						continue
+					}
+					if rp.Version == u.Version {
+						landedFlags[i] = true
+						break
+					}
+					if !uParsed {
+						uPV, _ = ParseEcoVersion(u.Ecosystem, u.Version)
+						uParsed = true
+					}
+					if uPV.Raw != "" && rp.ParsedVersion.Raw != "" && rp.ParsedVersion.Compare(uPV) >= 0 {
+						landedFlags[i] = true
+						break
+					}
+				}
+				if landedFlags[i] {
+					landedCnt++
+				}
+			}
+			hasPostPlanScan := false
+			if landedCnt == 0 && day-pDay >= 2 {
+				for _, u := range pl.Upgrades {
+					if scans := s.state.depScanHist[u.DeploymentID]; len(scans) > 0 && scans[len(scans)-1].Day >= pDay {
+						hasPostPlanScan = true
+						break
+					}
+				}
+			}
+			if landedCnt*3 >= nU || (landedCnt > 0 && nU <= 2) || hasPostPlanScan {
+				if stats == nil {
+					stats = make(map[string]teamStat, len(s.state.teams))
+				}
+				for i, u := range pl.Upgrades {
+					if d := s.state.deployments[u.DeploymentID]; d != nil {
+						st := stats[d.TeamID]
+						st.att++
+						if !landedFlags[i] {
+							st.fail++
+						}
+						stats[d.TeamID] = st
+					}
+				}
+			}
+		}
+		if len(stats) > 0 {
+			teamFailRate = make(map[string]float64, len(stats))
+			for tid, st := range stats {
+				p := (1.8 + float64(st.fail)) / (10.0 + float64(st.att))
+				if p < 0.03 {
+					p = 0.03
+				} else if p > 0.65 {
+					p = 0.65
+				}
+				teamFailRate[tid] = p
+			}
+		}
+	}
+
 	return PlanInput{
 		Day:             day,
 		Slots:           slots,
@@ -2168,5 +2256,6 @@ func (s *Store) buildPlanInputLocked(day int64, slots int) PlanInput {
 		Releases:        s.state.releasesByPkg,
 		ReleasesByCanon: s.state.releasesByCanon,
 		OpenExposures:   exps,
+		TeamFailRate:    teamFailRate,
 	}
 }

@@ -94,6 +94,8 @@ type s3EligDepMeta struct {
 	did     string
 	crit    int
 	gap     int
+	gap2    int
+	pBucket int
 	depPkgs map[EcoPkg]PlannerRunningPackage
 	ecoPkgs [4][]s3RunPkg
 }
@@ -135,6 +137,32 @@ func s3ClampSplit(fixBy, day int64) int {
 		return s3EvalHorizon + 1
 	}
 	return int(diff)
+}
+
+func s4ClampAccEnd(acceptedUntil *int64, day int64) uint8 {
+	if acceptedUntil == nil || *acceptedUntil < day {
+		return 0
+	}
+	diff := *acceptedUntil - day + 1
+	if diff > int64(s3EvalHorizon+1) {
+		return uint8(s3EvalHorizon + 1)
+	}
+	return uint8(diff)
+}
+
+func s4IntervalHorizonSum(suf *[s3EvalHorizon + 1]float64, lo, hi, split int) float64 {
+	if lo >= hi || lo >= s3EvalHorizon {
+		return 0.0
+	}
+	if hi > s3EvalHorizon {
+		hi = s3EvalHorizon
+	}
+	base := suf[lo] - suf[hi]
+	ovLo := max(lo, split)
+	if ovLo < hi {
+		return base + 4.0*(suf[ovLo]-suf[hi])
+	}
+	return base
 }
 
 func s3HorizonSum(suf *[s3EvalHorizon + 1]float64, gap, split int, alphaCong float64) float64 {
@@ -1745,15 +1773,18 @@ func appendS3DepStateSigFast(
 }
 
 type s3CachedCompTx struct {
-	moves      []s3PkgMove
-	sig        string
-	unitGain   float64
-	hb         *s3HyperBundle
-	srcCSP     *s3DepEcoCSP
-	moveVars4  [4]uint8
-	moveVis4   [4]uint8
-	compMask32 uint32
-	moveMask32 uint32
+	moves       []s3PkgMove
+	sig         string
+	unitGain    float64
+	hb          *s3HyperBundle
+	surpHB      *s3HyperBundle
+	srcCSP      *s3DepEcoCSP
+	moveVars4   [4]uint8
+	moveVis4    [4]uint8
+	compMask32  uint32
+	moveMask32  uint32
+	isSurplus   bool
+	zeroPenalty bool
 }
 
 type s3DepTransaction struct {
@@ -1834,8 +1865,19 @@ func (h *s3CELFHeap) Pop() any {
 	return it
 }
 
-// computeOptimizedStage3Plan implements the Stage 3 Freeze-Aware Coupled Hyper-Bundle CELF Policy.
+// computeOptimizedStage3Plan is preserved as a backwards-compatible entry point forwarding to Stage 4.
 func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
+	return computeOptimizedStage4Plan(in)
+}
+
+// computeOptimizedStage4Plan implements the Stage 4 Three-Pass Congestion-Adaptive Coupled Hyper-Bundle CELF Policy:
+//   - Pass 1: Primary CELF over unaccepted exposures + headroom-gated pre-window/pre-freeze acceptance expiry cliffs,
+//     pricing 2-window geometric retry insurance under Bayesian team failure rates and non-starving c*mu scaling,
+//     followed by 0-slot shared ride-alongs for unaccepted exposures.
+//   - Pass 2: Exhaustive exact Stage 4 Rule 4 saturation strictly over exposures NOT accepted on in.Day.
+//   - Pass 3: Post-Rule-4 0-slot ride-alongs and surplus-slot CELF pre-patching of accepted exposures expiring
+//     within the evaluation horizon, providing multi-window failure resilience with zero displacement of unaccepted exposures.
+func computeOptimizedStage4Plan(in PlanInput) []Upgrade {
 	if in.Slots <= 0 || len(in.OpenExposures) == 0 {
 		return []Upgrade{}
 	}
@@ -1879,10 +1921,20 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 					})
 				}
 			}
+			g1, g2 := dep.patchableGaps2(in.Day, s3EvalHorizon)
+			pRaw := 0.18
+			if in.TeamFailRate != nil {
+				if p, okP := in.TeamFailRate[dep.TeamID]; okP {
+					pRaw = p
+				}
+			}
+			pBucket := int(math.Round(pRaw * 50.0))
 			eligList = append(eligList, s3EligDepMeta{
 				did:     id,
 				crit:    dep.Criticality,
-				gap:     dep.freezeAwareGap(in.Day, s3EvalHorizon),
+				gap:     g1,
+				gap2:    g2,
+				pBucket: pBucket,
 				depPkgs: dep.Packages,
 				ecoPkgs: ecoPkgs,
 			})
@@ -1911,21 +1963,31 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 		}
 	}
 
+	const (
+		s4FlagHasUnacc  uint8 = 1
+		s4FlagHasExpAcc uint8 = 2
+	)
 	headFlat := make([]int32, nElig*nAllPkgs)
+	depPkgFlagsFlat := make([]uint8, nElig*nAllPkgs)
 	nextExp := make([]int32, len(in.OpenExposures))
 	expSplit := make([]uint8, len(in.OpenExposures))
+	expAccEnd := make([]uint8, len(in.OpenExposures))
 	depActiveEcoMask := make([]uint8, nElig)
 	var activeEcoMask uint8
 	activePkgBool := make([]bool, nAllPkgs)
-	sharedFleetPkgBool := make([]bool, nAllPkgs)
+	unaccFleetSharedBool := make([]bool, nAllPkgs)
+	unaccEligSharedBool := make([]bool, nAllPkgs)
 	extraSharedPkgs := make(map[EcoPkg]struct{}, 16)
 	hasMaxVulnVer := make([]bool, nAllPkgs)
 	maxVulnVerStr := make([]string, nAllPkgs)
 	maxVulnRunVer := make([]Version, nAllPkgs)
 	nonEligPlainPairs := make(map[depEcoPkg]struct{}, 64)
 	eligPlainPairCount := 0
-	eligSharedPkgCount := 0
+	unaccFleetSharedCount := 0
+	unaccEligSharedCount := 0
+	totalUnaccOpen := 0
 	eligDepEcoCount := 0
+	hasAnyExpiringAcc := false
 
 	lastDepID := ""
 	lastDepIdx := -2
@@ -1934,11 +1996,12 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 
 	for expIdx := len(in.OpenExposures) - 1; expIdx >= 0; expIdx-- {
 		exp := &in.OpenExposures[expIdx]
-		// Stage 4 Wave 1 baseline: exposures accepted on in.Day carry weight 0 and are
-		// excluded from Rule 4 and the starting policy (Wave 2 may evaluate *exp.AcceptedUntil expiry cliffs).
-		if exp.IsAccepted(in.Day) {
-			continue
+		accEnd := uint8(0)
+		if exp.AcceptedUntil != nil {
+			accEnd = s4ClampAccEnd(exp.AcceptedUntil, in.Day)
+			expAccEnd[expIdx] = accEnd
 		}
+
 		ep := EcoPkg{Ecosystem: exp.Ecosystem, Package: exp.Package}
 		var pid int
 		if ep == lastEP && lastPkgID != -2 {
@@ -1953,14 +2016,17 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 			lastPkgID = pid
 		}
 
-		if exp.Ecosystem != EcoPlain {
-			if pid >= 0 {
-				if !sharedFleetPkgBool[pid] {
-					sharedFleetPkgBool[pid] = true
-					eligSharedPkgCount++
+		if accEnd == 0 {
+			totalUnaccOpen++
+			if exp.Ecosystem != EcoPlain {
+				if pid >= 0 {
+					if !unaccFleetSharedBool[pid] {
+						unaccFleetSharedBool[pid] = true
+						unaccFleetSharedCount++
+					}
+				} else {
+					extraSharedPkgs[ep] = struct{}{}
 				}
-			} else {
-				extraSharedPkgs[ep] = struct{}{}
 			}
 		}
 
@@ -1981,12 +2047,30 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 			flatIdx := dIdx*nAllPkgs + pid
 			if runsFlat[flatIdx] != 0 {
 				expSplit[expIdx] = uint8(s3ClampSplit(exp.FixBy, in.Day))
-				prevHead := headFlat[flatIdx]
-				if prevHead == 0 {
-					eIdx := s3EcoIdx(exp.Ecosystem)
-					if eIdx == 0 {
-						eligPlainPairCount++
-					} else if eIdx > 0 {
+				nextExp[expIdx] = headFlat[flatIdx]
+				headFlat[flatIdx] = int32(expIdx + 1)
+
+				flags := depPkgFlagsFlat[flatIdx]
+				eIdx := s3EcoIdx(exp.Ecosystem)
+				if accEnd == 0 {
+					if (flags & s4FlagHasUnacc) == 0 {
+						depPkgFlagsFlat[flatIdx] = flags | s4FlagHasUnacc
+						if eIdx == 0 {
+							eligPlainPairCount++
+						} else if eIdx > 0 && !unaccEligSharedBool[pid] {
+							unaccEligSharedBool[pid] = true
+							unaccEligSharedCount++
+						}
+					}
+				} else if accEnd < uint8(s3EvalHorizon) {
+					hasAnyExpiringAcc = true
+					if (flags & s4FlagHasExpAcc) == 0 {
+						depPkgFlagsFlat[flatIdx] = flags | s4FlagHasExpAcc
+					}
+				}
+
+				if accEnd < uint8(s3EvalHorizon) && flags == 0 {
+					if eIdx > 0 {
 						if !hasMaxVulnVer[pid] {
 							rp := eligList[dIdx].depPkgs[ep]
 							hasMaxVulnVer[pid] = true
@@ -2009,12 +2093,10 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 						}
 					}
 				}
-				nextExp[expIdx] = prevHead
-				headFlat[flatIdx] = int32(expIdx + 1)
 				continue
 			}
 		}
-		if exp.Ecosystem == EcoPlain {
+		if accEnd == 0 && exp.Ecosystem == EcoPlain {
 			nonEligPlainPairs[depEcoPkg{dep: exp.DeploymentID, eco: exp.Ecosystem, pkg: exp.Package}] = struct{}{}
 		}
 	}
@@ -2050,13 +2132,16 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 	}
 
 	totalPlainPairs := eligPlainPairCount + len(nonEligPlainPairs)
-	totalSharedPkgs := eligSharedPkgCount + len(extraSharedPkgs)
+	totalSharedPkgs := unaccFleetSharedCount + len(extraSharedPkgs)
 	estFleetSlots := float64(totalPlainPairs) + 1.8*float64(totalSharedPkgs)
 	rho := estFleetSlots / (7.0 * float64(max(1, in.Slots)))
 	alphaCong := 0.0
 	if rho > 1.0 {
 		alphaCong = min(0.80, max(0.0, 1.0-1.0/rho))
 	}
+	todayUnaccDemand := float64(eligPlainPairCount) + 1.3*float64(unaccEligSharedCount)
+	hasTodayHeadroom := todayUnaccDemand < 1.15*float64(in.Slots)
+	cmuGate := min(1.0, max(0.0, (1.75-rho)/0.55))
 
 	var gammas [s3EvalHorizon]float64
 	gammas[0] = 1.0
@@ -2112,13 +2197,16 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 			continue
 		}
 		rawAdvs := in.AdvisoriesByP[ep]
-		nAdvs := len(rawAdvs)
+		advs := make([]PlannerAdvisory, 0, len(rawAdvs))
+		for _, ra := range rawAdvs {
+			if ra.WithdrawnDay == nil {
+				advs = append(advs, ra)
+			}
+		}
+		nAdvs := len(advs)
 		if nAdvs > s3MaxBitmaskAdvisories {
 			return ComputeBaselinePlan(in)
 		}
-
-		advs := make([]PlannerAdvisory, nAdvs)
-		copy(advs, rawAdvs)
 		slices.SortFunc(advs, func(a, b PlannerAdvisory) int {
 			return cmp.Compare(a.AdvisoryID, b.AdvisoryID)
 		})
@@ -2301,30 +2389,41 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 		}
 	}
 
-	evalUnitVerGain := func(pInfo *pkgEvalInfo, origIdx int, cMask64 uint64, cMask *s3AdvMask, unitValByBit []float64, gap int) float64 {
+	evalUnitVerGain := func(
+		pInfo *pkgEvalInfo,
+		origIdx int,
+		valMask64 uint64,
+		valMask *s3AdvMask,
+		openMask64 uint64,
+		openMask *s3AdvMask,
+		unitValByBit []float64,
+		gap int,
+	) (float64, bool) {
 		penGap := max(gap, 14)
 		sc := 0.0
 		if pInfo.nWords <= 1 {
 			m64 := pInfo.origToMask64[origIdx]
-			for cm := cMask64 &^ m64; cm != 0; cm &= cm - 1 {
+			for cm := valMask64 &^ m64; cm != 0; cm &= cm - 1 {
 				sc += unitValByBit[bits.TrailingZeros64(cm)]
 			}
-			for om := m64 &^ cMask64; om != 0; om &= om - 1 {
+			om64 := m64 &^ openMask64
+			for om := om64; om != 0; om &= om - 1 {
 				bitIdx := bits.TrailingZeros64(om)
 				sc -= s3HorizonSum(&pInfo.advSuf[bitIdx], penGap, pInfo.advSLA[bitIdx]+1, alphaCong)
 			}
-			return sc
+			return sc, om64 != 0
 		}
 		m := &pInfo.origToMask[origIdx]
 		var cm, om s3AdvMask
-		if s3MaskAndNotPtr(cMask, m, &cm, pInfo.nWords) {
+		if s3MaskAndNotPtr(valMask, m, &cm, pInfo.nWords) {
 			for w := 0; w < pInfo.nWords; w++ {
 				for word := cm[w]; word != 0; word &= word - 1 {
 					sc += unitValByBit[(w<<6)+bits.TrailingZeros64(word)]
 				}
 			}
 		}
-		if s3MaskAndNotPtr(m, cMask, &om, pInfo.nWords) {
+		hasPen := s3MaskAndNotPtr(m, openMask, &om, pInfo.nWords)
+		if hasPen {
 			for w := 0; w < pInfo.nWords; w++ {
 				for word := om[w]; word != 0; word &= word - 1 {
 					bitIdx := (w << 6) + bits.TrailingZeros64(word)
@@ -2332,7 +2431,7 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 				}
 			}
 		}
-		return sc
+		return sc, hasPen
 	}
 
 	// 3. Build array-indexed GlobalReqArray, deduplicate CSPs, and memoize component co-upgrades across deployments.
@@ -2355,11 +2454,20 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 	hbBySig := make(map[string]*s3HyperBundle, 128)
 	allDepTxs := make([][]s3DepTransaction, nDek)
 
-	getOrCreateHB := func(eco, sig string, moves []s3PkgMove) *s3HyperBundle {
-		hb, ok := hbBySig[sig]
+	var surplusPlainTxs []s3DepTransaction
+	var surplusHBBySig map[string]*s3HyperBundle
+	var rideAlongAccTxs [][]s3DepTransaction
+	if hasAnyExpiringAcc {
+		surplusPlainTxs = make([]s3DepTransaction, 0, 64)
+		surplusHBBySig = make(map[string]*s3HyperBundle, 32)
+		rideAlongAccTxs = make([][]s3DepTransaction, nDek)
+	}
+
+	getOrCreateHB := func(hMap map[string]*s3HyperBundle, eco, sig string, moves []s3PkgMove) *s3HyperBundle {
+		hb, ok := hMap[sig]
 		if !ok {
 			hb = &s3HyperBundle{eco: eco, sig: sig, moves: moves}
-			hbBySig[sig] = hb
+			hMap[sig] = hb
 		}
 		return hb
 	}
@@ -2406,11 +2514,22 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 				}
 			}
 		}
-		if eco == EcoPlain {
-			plainTxs = append(plainTxs, tx)
+		if !cTx.isSurplus {
+			if eco == EcoPlain {
+				plainTxs = append(plainTxs, tx)
+			} else {
+				allDepTxs[dekID] = append(allDepTxs[dekID], tx)
+				cTx.hb.txs = append(cTx.hb.txs, tx)
+			}
 		} else {
-			allDepTxs[dekID] = append(allDepTxs[dekID], tx)
-			cTx.hb.txs = append(cTx.hb.txs, tx)
+			if eco == EcoPlain {
+				surplusPlainTxs = append(surplusPlainTxs, tx)
+			} else {
+				cTx.surpHB.txs = append(cTx.surpHB.txs, tx)
+				if cTx.zeroPenalty {
+					rideAlongAccTxs[dekID] = append(rideAlongAccTxs[dekID], tx)
+				}
+			}
 		}
 	}
 
@@ -2431,18 +2550,28 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 		}
 		cspByDek[dekID] = csp
 		crit := float64(meta.crit)
-		gap := meta.gap
+		g1c := min(s3EvalHorizon, meta.gap)
+		g2c := min(s3EvalHorizon, max(g1c, meta.gap2))
+		pRaw := float64(meta.pBucket) / 50.0
+		pRetry := pRaw
+		if cmuGate <= 0.0 {
+			pRetry = min(0.08, 0.4*pRaw)
+		}
+		cmu := 1.0 - 0.50*cmuGate*pRaw
+		w1 := pRetry + (1.0-pRetry)*alphaCong
+		p2 := pRetry * pRetry
+		w2 := p2 + (1.0-p2)*alphaCong
 		depBase := dIdx * nAllPkgs
 
 		for _, comp := range csp.compPkgs {
-			compHasOpen := false
+			compHasActionable := false
 			for _, u := range comp {
-				if headFlat[depBase+csp.pkgIDs[u]] != 0 {
-					compHasOpen = true
+				if depPkgFlagsFlat[depBase+csp.pkgIDs[u]] != 0 {
+					compHasActionable = true
 					break
 				}
 			}
-			if !compHasOpen {
+			if !compHasActionable {
 				continue
 			}
 
@@ -2459,39 +2588,96 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 					continue
 				}
 				pName := csp.pkgs[i]
-				var valByBitBuf [64]float64
-				var unitValByBit []float64
+				hasExpAcc := (depPkgFlagsFlat[depBase+pid] & s4FlagHasExpAcc) != 0
+				var valPrimBuf [64]float64
+				var valSurpBuf [64]float64
+				var unitValPrim []float64
+				var unitValSurp []float64
 				if pInfo.nAdvs <= 64 {
-					unitValByBit = valByBitBuf[:pInfo.nAdvs]
+					unitValPrim = valPrimBuf[:pInfo.nAdvs]
+					if hasExpAcc {
+						unitValSurp = valSurpBuf[:pInfo.nAdvs]
+					}
 				} else {
-					unitValByBit = make([]float64, pInfo.nAdvs)
+					unitValPrim = make([]float64, pInfo.nAdvs)
+					if hasExpAcc {
+						unitValSurp = make([]float64, pInfo.nAdvs)
+					}
 				}
-				var cMask64 uint64
-				var cMask s3AdvMask
+				var openMask64, primMask64, surpMask64 uint64
+				var openMask, primMask, surpMask s3AdvMask
 				for cur := headFlat[depBase+pid]; cur != 0; cur = nextExp[cur-1] {
 					idxE := cur - 1
-					if j, okAdv := lookupAdvBit(pInfo, in.OpenExposures[idxE].AdvisoryID); okAdv {
+					j, okAdv := lookupAdvBit(pInfo, in.OpenExposures[idxE].AdvisoryID)
+					if !okAdv {
+						continue
+					}
+					if pInfo.nWords <= 1 {
+						openMask64 |= uint64(1) << uint(j)
+					} else {
+						openMask.setBit(j)
+					}
+					split := int(expSplit[idxE])
+					accEnd := int(expAccEnd[idxE])
+					suf := &pInfo.advSuf[j]
+					if accEnd == 0 {
 						if pInfo.nWords <= 1 {
-							cMask64 |= uint64(1) << uint(j)
+							primMask64 |= uint64(1) << uint(j)
 						} else {
-							cMask.setBit(j)
+							primMask.setBit(j)
 						}
-						unitValByBit[j] = s3HorizonSum(&pInfo.advSuf[j], gap, int(expSplit[idxE]), alphaCong)
+						v0 := s4IntervalHorizonSum(suf, 0, g1c, split)
+						v1 := w1 * s4IntervalHorizonSum(suf, g1c, g2c, split)
+						v2 := w2 * s4IntervalHorizonSum(suf, g2c, s3EvalHorizon, split)
+						unitValPrim[j] = cmu * (v0 + v1 + v2)
+					} else if accEnd < g2c {
+						if accEnd < g1c && (hasTodayHeadroom || (g1c-accEnd) >= 5) {
+							if pInfo.nWords <= 1 {
+								primMask64 |= uint64(1) << uint(j)
+							} else {
+								primMask.setBit(j)
+							}
+							v0 := s4IntervalHorizonSum(suf, accEnd, g1c, split)
+							v1 := w1 * s4IntervalHorizonSum(suf, g1c, g2c, split)
+							scale := 0.70
+							if hasTodayHeadroom {
+								scale = 1.0
+							}
+							unitValPrim[j] = cmu * scale * (v0 + v1)
+						}
+						if unitValSurp != nil && totalUnaccOpen > 0 {
+							if pInfo.nWords <= 1 {
+								surpMask64 |= uint64(1) << uint(j)
+							} else {
+								surpMask.setBit(j)
+							}
+							v0s := s4IntervalHorizonSum(suf, accEnd, g1c, split)
+							v1s := w1 * s4IntervalHorizonSum(suf, max(accEnd, g1c), g2c, split)
+							v2s := w2 * s4IntervalHorizonSum(suf, max(accEnd, g2c), s3EvalHorizon, split)
+							unitValSurp[j] = cmu * (v0s + v1s + v2s)
+						}
 					}
 				}
-				emitSingle := func(vi, origIdx int, sc float64) {
+				emitSingle := func(vi, origIdx int, sc float64, isSurp, zeroPen bool) {
 					moves := []s3PkgMove{{pkg: pName, origIdx: origIdx, verStr: csp.valStr[i][vi]}}
 					sig := formatS3MoveSig(dek.eco, moves)
-					var hb *s3HyperBundle
+					var hb, surpHB *s3HyperBundle
 					if dek.eco != EcoPlain {
-						hb = getOrCreateHB(dek.eco, sig, moves)
+						if !isSurp {
+							hb = getOrCreateHB(hbBySig, dek.eco, sig, moves)
+						} else {
+							surpHB = getOrCreateHB(surplusHBBySig, dek.eco, sig, moves)
+						}
 					}
 					cTx := s3CachedCompTx{
-						moves:    moves,
-						sig:      sig,
-						unitGain: sc / crit,
-						hb:       hb,
-						srcCSP:   csp,
+						moves:       moves,
+						sig:         sig,
+						unitGain:    sc / crit,
+						hb:          hb,
+						surpHB:      surpHB,
+						srcCSP:      csp,
+						isSurplus:   isSurp,
+						zeroPenalty: zeroPen,
 					}
 					if csp.canFast64 {
 						cTx.moveVars4[0] = uint8(i)
@@ -2502,15 +2688,14 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 					emitCachedTx(dekID, meta.did, dek.eco, csp, &cTx, sc)
 				}
 				if pInfo.nWords <= 1 {
-					if cMask64 == 0 {
-						continue
-					}
 					var seen64Buf [16]uint64
 					seen64 := seen64Buf[:0]
 					for vi := 1; vi < nVals; vi++ {
 						origIdx := csp.valOrigIdx[i][vi]
 						m64 := pInfo.origToMask64[origIdx]
-						if (cMask64 &^ m64) == 0 {
+						closesPrim := (primMask64 &^ m64) != 0
+						closesSurp := (surpMask64 &^ m64) != 0
+						if !closesPrim && !closesSurp {
 							continue
 						}
 						isAnchor := pInfo.isFleetAnchor != nil && pInfo.isFleetAnchor[origIdx]
@@ -2525,21 +2710,30 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 							if !dup {
 								seen64 = append(seen64, m64)
 							}
-							sc := crit * evalUnitVerGain(pInfo, origIdx, cMask64, nil, unitValByBit, gap)
-							if sc > 0.0 {
-								emitSingle(vi, origIdx, sc)
+							emittedPrim := false
+							if closesPrim {
+								ug, _ := evalUnitVerGain(pInfo, origIdx, primMask64, nil, openMask64, nil, unitValPrim, g1c)
+								if ug > 0.0 {
+									emitSingle(vi, origIdx, crit*ug, false, false)
+									emittedPrim = true
+								}
+							}
+							if !emittedPrim && closesSurp && unitValSurp != nil {
+								ug, hasPen := evalUnitVerGain(pInfo, origIdx, surpMask64, nil, openMask64, nil, unitValSurp, g1c)
+								if ug > 0.0 {
+									emitSingle(vi, origIdx, crit*ug, true, !hasPen)
+								}
 							}
 						}
 					}
 				} else {
-					if cMask.isZero(pInfo.nWords) {
-						continue
-					}
 					seenAM := make([]s3AdvMask, 0, 8)
 					for vi := 1; vi < nVals; vi++ {
 						origIdx := csp.valOrigIdx[i][vi]
 						m := &pInfo.origToMask[origIdx]
-						if !s3HasAndNotPtr(&cMask, m, pInfo.nWords) {
+						closesPrim := s3HasAndNotPtr(&primMask, m, pInfo.nWords)
+						closesSurp := unitValSurp != nil && s3HasAndNotPtr(&surpMask, m, pInfo.nWords)
+						if !closesPrim && !closesSurp {
 							continue
 						}
 						isAnchor := pInfo.isFleetAnchor != nil && pInfo.isFleetAnchor[origIdx]
@@ -2554,9 +2748,19 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 							if !dup {
 								seenAM = append(seenAM, *m)
 							}
-							sc := crit * evalUnitVerGain(pInfo, origIdx, 0, &cMask, unitValByBit, gap)
-							if sc > 0.0 {
-								emitSingle(vi, origIdx, sc)
+							emittedPrim := false
+							if closesPrim {
+								ug, _ := evalUnitVerGain(pInfo, origIdx, 0, &primMask, 0, &openMask, unitValPrim, g1c)
+								if ug > 0.0 {
+									emitSingle(vi, origIdx, crit*ug, false, false)
+									emittedPrim = true
+								}
+							}
+							if !emittedPrim && closesSurp {
+								ug, hasPen := evalUnitVerGain(pInfo, origIdx, 0, &surpMask, 0, &openMask, unitValSurp, g1c)
+								if ug > 0.0 {
+									emitSingle(vi, origIdx, crit*ug, true, !hasPen)
+								}
 							}
 						}
 					}
@@ -2564,10 +2768,14 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 				continue
 			}
 
-			// Multi-package coupled component: cross-deployment memoization!
+			// Multi-package coupled component: collision-free cross-deployment memoization!
 			kb := append(keyBuf[:0], dek.eco...)
 			kb = append(kb, '#')
-			kb = strconv.AppendInt(kb, int64(gap), 10)
+			kb = strconv.AppendInt(kb, int64(g1c), 10)
+			kb = append(kb, ',')
+			kb = strconv.AppendInt(kb, int64(g2c), 10)
+			kb = append(kb, ',')
+			kb = strconv.AppendInt(kb, int64(meta.pBucket), 10)
 			kb = append(kb, '#')
 			kb = strconv.AppendInt(kb, int64(min(len(comp), in.Slots)), 10)
 			kb = append(kb, '#')
@@ -2586,14 +2794,15 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 						for cur := head; cur != 0; cur = nextExp[cur-1] {
 							idxE := cur - 1
 							if j, okAdv := lookupAdvBit(pInfo, in.OpenExposures[idxE].AdvisoryID); okAdv {
-								pairs = append(pairs, (uint32(j)<<8)|uint32(expSplit[idxE]))
+								// Collision-free 32-bit packing: (advBit << 14) | (expSplit << 7) | expAccEnd
+								pairs = append(pairs, (uint32(j)<<14)|(uint32(expSplit[idxE])<<7)|uint32(expAccEnd[idxE]))
 							}
 						}
 						if len(pairs) > 1 {
 							slices.Sort(pairs)
 						}
 						for _, pr := range pairs {
-							kb = append(kb, byte(pr>>16), byte(pr>>8), byte(pr), ',')
+							kb = append(kb, byte(pr>>24), byte(pr>>16), byte(pr>>8), byte(pr), ',')
 						}
 					}
 				}
@@ -2602,213 +2811,326 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 
 			cachedTxs, hit := compTxMemo[string(kb)]
 			if !hit {
-				unitValGains := make([][]float64, csp.m)
-				varCMasks := make([]s3AdvMask, csp.m)
-				varCMasks64 := make([]uint64, csp.m)
-				varHasOpen := make([]bool, csp.m)
+				unitValPrimGains := make([][]float64, csp.m)
+				varPrimMasks := make([]s3AdvMask, csp.m)
+				varPrimMasks64 := make([]uint64, csp.m)
+				varHasPrim := make([]bool, csp.m)
+
+				var unitValSurpGains [][]float64
+				var varSurpMasks []s3AdvMask
+				var varSurpMasks64 []uint64
+				var varHasSurp []bool
+				var varNoPen [][]bool
+				compHasSurp := false
+				for _, u := range comp {
+					if (depPkgFlagsFlat[depBase+csp.pkgIDs[u]] & s4FlagHasExpAcc) != 0 {
+						compHasSurp = true
+						break
+					}
+				}
+				if compHasSurp {
+					unitValSurpGains = make([][]float64, csp.m)
+					varSurpMasks = make([]s3AdvMask, csp.m)
+					varSurpMasks64 = make([]uint64, csp.m)
+					varHasSurp = make([]bool, csp.m)
+					varNoPen = make([][]bool, csp.m)
+				}
 
 				for _, u := range comp {
 					nVals := len(csp.valOrigIdx[u])
-					unitValGains[u] = make([]float64, nVals)
+					unitValPrimGains[u] = make([]float64, nVals)
+					if compHasSurp {
+						unitValSurpGains[u] = make([]float64, nVals)
+						varNoPen[u] = make([]bool, nVals)
+						varNoPen[u][0] = true
+					}
 					pid := csp.pkgIDs[u]
 					pInfo := pkgInfosByID[pid]
 					if pInfo == nil || pInfo.nAdvs == 0 {
+						if compHasSurp {
+							for vi := 1; vi < nVals; vi++ {
+								varNoPen[u][vi] = true
+							}
+						}
 						continue
 					}
-					var valByBitBuf [64]float64
-					var unitValByBit []float64
+					var valPrimBuf [64]float64
+					var valSurpBuf [64]float64
+					var unitValPrim []float64
+					var unitValSurp []float64
 					if pInfo.nAdvs <= 64 {
-						unitValByBit = valByBitBuf[:pInfo.nAdvs]
+						unitValPrim = valPrimBuf[:pInfo.nAdvs]
+						if compHasSurp {
+							unitValSurp = valSurpBuf[:pInfo.nAdvs]
+						}
 					} else {
-						unitValByBit = make([]float64, pInfo.nAdvs)
+						unitValPrim = make([]float64, pInfo.nAdvs)
+						if compHasSurp {
+							unitValSurp = make([]float64, pInfo.nAdvs)
+						}
 					}
-					var cMask64 uint64
-					var cMask s3AdvMask
+					var openMask64, primMask64, surpMask64 uint64
+					var openMask, primMask, surpMask s3AdvMask
 					for cur := headFlat[depBase+pid]; cur != 0; cur = nextExp[cur-1] {
 						idxE := cur - 1
 						if j, okAdv := lookupAdvBit(pInfo, in.OpenExposures[idxE].AdvisoryID); okAdv {
 							if pInfo.nWords <= 1 {
-								cMask64 |= uint64(1) << uint(j)
+								openMask64 |= uint64(1) << uint(j)
 							} else {
-								cMask.setBit(j)
+								openMask.setBit(j)
 							}
-							unitValByBit[j] = s3HorizonSum(&pInfo.advSuf[j], gap, int(expSplit[idxE]), alphaCong)
+							split := int(expSplit[idxE])
+							accEnd := int(expAccEnd[idxE])
+							suf := &pInfo.advSuf[j]
+							if accEnd == 0 {
+								if pInfo.nWords <= 1 {
+									primMask64 |= uint64(1) << uint(j)
+								} else {
+									primMask.setBit(j)
+								}
+								v0 := s4IntervalHorizonSum(suf, 0, g1c, split)
+								v1 := w1 * s4IntervalHorizonSum(suf, g1c, g2c, split)
+								v2 := w2 * s4IntervalHorizonSum(suf, g2c, s3EvalHorizon, split)
+								unitValPrim[j] = cmu * (v0 + v1 + v2)
+							} else if accEnd < g2c {
+								if accEnd < g1c && (hasTodayHeadroom || (g1c-accEnd) >= 5) {
+									if pInfo.nWords <= 1 {
+										primMask64 |= uint64(1) << uint(j)
+									} else {
+										primMask.setBit(j)
+									}
+									v0 := s4IntervalHorizonSum(suf, accEnd, g1c, split)
+									v1 := w1 * s4IntervalHorizonSum(suf, g1c, g2c, split)
+									scale := 0.70
+									if hasTodayHeadroom {
+										scale = 1.0
+									}
+									unitValPrim[j] = cmu * scale * (v0 + v1)
+								}
+								if compHasSurp && totalUnaccOpen > 0 {
+									if pInfo.nWords <= 1 {
+										surpMask64 |= uint64(1) << uint(j)
+									} else {
+										surpMask.setBit(j)
+									}
+									v0s := s4IntervalHorizonSum(suf, accEnd, g1c, split)
+									v1s := w1 * s4IntervalHorizonSum(suf, max(accEnd, g1c), g2c, split)
+									v2s := w2 * s4IntervalHorizonSum(suf, max(accEnd, g2c), s3EvalHorizon, split)
+									unitValSurp[j] = cmu * (v0s + v1s + v2s)
+								}
+							}
 						}
 					}
 					if pInfo.nWords <= 1 {
-						varCMasks64[u] = cMask64
-						varHasOpen[u] = (cMask64 != 0)
+						varPrimMasks64[u] = primMask64
+						varHasPrim[u] = (primMask64 != 0)
+						if compHasSurp {
+							varSurpMasks64[u] = surpMask64
+							varHasSurp[u] = (surpMask64 != 0)
+						}
 					} else {
-						varCMasks[u] = cMask
-						varHasOpen[u] = !cMask.isZero(pInfo.nWords)
+						varPrimMasks[u] = primMask
+						varHasPrim[u] = !primMask.isZero(pInfo.nWords)
+						if compHasSurp {
+							varSurpMasks[u] = surpMask
+							varHasSurp[u] = !surpMask.isZero(pInfo.nWords)
+						}
 					}
 					for vi := 1; vi < nVals; vi++ {
-						unitValGains[u][vi] = evalUnitVerGain(pInfo, csp.valOrigIdx[u][vi], cMask64, &cMask, unitValByBit, gap)
+						origIdx := csp.valOrigIdx[u][vi]
+						ugP, hasPen := evalUnitVerGain(pInfo, origIdx, primMask64, &primMask, openMask64, &openMask, unitValPrim, g1c)
+						unitValPrimGains[u][vi] = ugP
+						if compHasSurp {
+							ugS, _ := evalUnitVerGain(pInfo, origIdx, surpMask64, &surpMask, openMask64, &openMask, unitValSurp, g1c)
+							unitValSurpGains[u][vi] = ugS
+							varNoPen[u][vi] = !hasPen
+						}
 					}
 				}
 
 				seenCompSigs := make(map[string]struct{}, 8)
-				recordCompSol := func(sol []s3PkgMove) (float64, float64, bool) {
-					if len(sol) == 0 {
-						return 0, 0, false
-					}
-					slices.SortFunc(sol, func(a, b s3PkgMove) int {
-						return cmp.Compare(a.pkg, b.pkg)
-					})
-					unitGain := 0.0
-					for _, mv := range sol {
-						uVar := csp.pkgToVar[mv.pkg]
-						uVi := csp.findViByOrig(uVar, mv.origIdx)
-						if uVi > 0 {
-							unitGain += unitValGains[uVar][uVi]
+				solveCompForMode := func(isSurp bool, varHas []bool, masks64 []uint64, masks []s3AdvMask, valGains [][]float64) {
+					recordCompSol := func(sol []s3PkgMove) (float64, float64, bool) {
+						if len(sol) == 0 {
+							return 0, 0, false
 						}
+						slices.SortFunc(sol, func(a, b s3PkgMove) int {
+							return cmp.Compare(a.pkg, b.pkg)
+						})
+						unitGain := 0.0
+						zeroPen := true
+						for _, mv := range sol {
+							uVar := csp.pkgToVar[mv.pkg]
+							uVi := csp.findViByOrig(uVar, mv.origIdx)
+							if uVi > 0 {
+								unitGain += valGains[uVar][uVi]
+								if isSurp && !varNoPen[uVar][uVi] {
+									zeroPen = false
+								}
+							}
+						}
+						if cmuGate > 0.0 && len(sol) > 1 {
+							unitGain *= math.Pow(0.96, float64(len(sol)-1))
+						}
+						eff := unitGain / max(0.5, float64(len(sol)))
+						if unitGain > 0.0 {
+							sig := formatS3MoveSig(dek.eco, sol)
+							if _, dup := seenCompSigs[sig]; !dup {
+								seenCompSigs[sig] = struct{}{}
+								var hb, surpHB *s3HyperBundle
+								if dek.eco != EcoPlain {
+									if !isSurp {
+										hb = getOrCreateHB(hbBySig, dek.eco, sig, sol)
+									} else {
+										surpHB = getOrCreateHB(surplusHBBySig, dek.eco, sig, sol)
+									}
+								}
+								cTx := s3CachedCompTx{
+									moves:       sol,
+									sig:         sig,
+									unitGain:    unitGain,
+									hb:          hb,
+									surpHB:      surpHB,
+									srcCSP:      csp,
+									isSurplus:   isSurp,
+									zeroPenalty: zeroPen,
+								}
+								if csp.canFast64 && len(sol) <= 4 {
+									for idx, mv := range sol {
+										uVar := csp.pkgToVar[mv.pkg]
+										uVi := csp.findViByOrig(uVar, mv.origIdx)
+										cTx.moveVars4[idx] = uint8(uVar)
+										cTx.moveVis4[idx] = uint8(uVi)
+										cTx.moveMask32 |= uint32(1) << uint(uVar)
+										if idx == 0 {
+											cTx.compMask32 = csp.compMask32[uVar]
+										}
+									}
+								}
+								cachedTxs = append(cachedTxs, cTx)
+							}
+						}
+						return eff, unitGain, true
 					}
-					eff := unitGain / max(0.5, float64(len(sol)))
-					if unitGain > 0.0 {
-						sig := formatS3MoveSig(dek.eco, sol)
-						if _, dup := seenCompSigs[sig]; !dup {
-							seenCompSigs[sig] = struct{}{}
-							var hb *s3HyperBundle
-							if dek.eco != EcoPlain {
-								hb = getOrCreateHB(dek.eco, sig, sol)
-							}
-							cTx := s3CachedCompTx{
-								moves:    sol,
-								sig:      sig,
-								unitGain: unitGain,
-								hb:       hb,
-								srcCSP:   csp,
-							}
-							if csp.canFast64 && len(sol) <= 4 {
-								for idx, mv := range sol {
-									uVar := csp.pkgToVar[mv.pkg]
-									uVi := csp.findViByOrig(uVar, mv.origIdx)
-									cTx.moveVars4[idx] = uint8(uVar)
-									cTx.moveVis4[idx] = uint8(uVi)
-									cTx.moveMask32 |= uint32(1) << uint(uVar)
-									if idx == 0 {
-										cTx.compMask32 = csp.compMask32[uVar]
+
+					for _, i := range comp {
+						if !varHas[i] {
+							continue
+						}
+						pInfo := pkgInfosByID[csp.pkgIDs[i]]
+						nVals := len(csp.valOrigIdx[i])
+
+						var candBuf [16]int
+						candVis := candBuf[:0]
+						allClosingBits := make([]uint64, csp.domWords(i))
+						closingCount := 0
+
+						if pInfo.nWords <= 1 {
+							cMask64 := masks64[i]
+							var seen64Buf [16]uint64
+							seen64 := seen64Buf[:0]
+							for vi := 1; vi < nVals; vi++ {
+								origIdx := csp.valOrigIdx[i][vi]
+								m64 := pInfo.origToMask64[origIdx]
+								if (cMask64 &^ m64) != 0 {
+									s3SetBit(allClosingBits, vi)
+									closingCount++
+									isAnchor := pInfo.isFleetAnchor != nil && pInfo.isFleetAnchor[origIdx]
+									dup := false
+									for _, prev := range seen64 {
+										if prev == m64 {
+											dup = true
+											break
+										}
+									}
+									if !dup || isAnchor {
+										if !dup {
+											seen64 = append(seen64, m64)
+										}
+										candVis = append(candVis, vi)
 									}
 								}
 							}
-							cachedTxs = append(cachedTxs, cTx)
+						} else {
+							cMask := &masks[i]
+							seenAM := make([]s3AdvMask, 0, 8)
+							for vi := 1; vi < nVals; vi++ {
+								origIdx := csp.valOrigIdx[i][vi]
+								m := &pInfo.origToMask[origIdx]
+								if s3HasAndNotPtr(cMask, m, pInfo.nWords) {
+									s3SetBit(allClosingBits, vi)
+									closingCount++
+									isAnchor := pInfo.isFleetAnchor != nil && pInfo.isFleetAnchor[origIdx]
+									dup := false
+									for k := range seenAM {
+										if s3MaskEquals(&seenAM[k], m, pInfo.nWords) {
+											dup = true
+											break
+										}
+									}
+									if !dup || isAnchor {
+										if !dup {
+											seenAM = append(seenAM, *m)
+										}
+										candVis = append(candVis, vi)
+									}
+								}
+							}
+						}
+						if closingCount == 0 {
+							continue
+						}
+
+						limitCand := min(4, len(candVis))
+						hasCandBest := false
+						bestCandA, bestCandB := -math.MaxFloat64, -math.MaxFloat64
+						if csp.canFast64 {
+							var testedExact uint64
+							for k := 0; k < limitCand; k++ {
+								rMask := uint64(1) << uint(candVis[k])
+								sol, _, _, hitLim := csp.solveCoUpgrade64Fast(0, nil, nil, i, rMask, nil, in.Slots, s3ModeBestGain, valGains, 96, false, 0, 0)
+								if !hitLim {
+									testedExact |= rMask
+								}
+								if eff, ug, okSol := recordCompSol(sol); okSol {
+									if !hasCandBest || eff > bestCandA || (eff == bestCandA && ug > bestCandB) {
+										hasCandBest = true
+										bestCandA, bestCandB = eff, ug
+									}
+								}
+							}
+							remClosing := allClosingBits[0] &^ testedExact
+							if remClosing != 0 {
+								sol, _, _, _ := csp.solveCoUpgrade64Fast(0, nil, nil, i, remClosing, nil, in.Slots, s3ModeBestGain, valGains, 96, hasCandBest, bestCandA, bestCandB)
+								recordCompSol(sol)
+							}
+						} else {
+							remBits := s3CloneBits(allClosingBits)
+							for k := 0; k < limitCand; k++ {
+								b := make([]uint64, csp.domWords(i))
+								s3SetBit(b, candVis[k])
+								sol, _, _, hitLim := csp.solveCoUpgradeMultiFast(nil, i, b, nil, in.Slots, s3ModeBestGain, valGains, 96, false, 0, 0)
+								if !hitLim {
+									s3ClearBit(remBits, candVis[k])
+								}
+								if eff, ug, okSol := recordCompSol(sol); okSol {
+									if !hasCandBest || eff > bestCandA || (eff == bestCandA && ug > bestCandB) {
+										hasCandBest = true
+										bestCandA, bestCandB = eff, ug
+									}
+								}
+							}
+							if !s3IsZero(remBits) {
+								sol, _, _, _ := csp.solveCoUpgradeMultiFast(nil, i, remBits, nil, in.Slots, s3ModeBestGain, valGains, 96, hasCandBest, bestCandA, bestCandB)
+								recordCompSol(sol)
+							}
 						}
 					}
-					return eff, unitGain, true
 				}
 
-				for _, i := range comp {
-					if !varHasOpen[i] {
-						continue
-					}
-					pInfo := pkgInfosByID[csp.pkgIDs[i]]
-					nVals := len(csp.valOrigIdx[i])
-
-					var candBuf [16]int
-					candVis := candBuf[:0]
-					allClosingBits := make([]uint64, csp.domWords(i))
-					closingCount := 0
-
-					if pInfo.nWords <= 1 {
-						cMask64 := varCMasks64[i]
-						var seen64Buf [16]uint64
-						seen64 := seen64Buf[:0]
-						for vi := 1; vi < nVals; vi++ {
-							origIdx := csp.valOrigIdx[i][vi]
-							m64 := pInfo.origToMask64[origIdx]
-							if (cMask64 &^ m64) != 0 {
-								s3SetBit(allClosingBits, vi)
-								closingCount++
-								isAnchor := pInfo.isFleetAnchor != nil && pInfo.isFleetAnchor[origIdx]
-								dup := false
-								for _, prev := range seen64 {
-									if prev == m64 {
-										dup = true
-										break
-									}
-								}
-								if !dup || isAnchor {
-									if !dup {
-										seen64 = append(seen64, m64)
-									}
-									candVis = append(candVis, vi)
-								}
-							}
-						}
-					} else {
-						cMask := &varCMasks[i]
-						seenAM := make([]s3AdvMask, 0, 8)
-						for vi := 1; vi < nVals; vi++ {
-							origIdx := csp.valOrigIdx[i][vi]
-							m := &pInfo.origToMask[origIdx]
-							if s3HasAndNotPtr(cMask, m, pInfo.nWords) {
-								s3SetBit(allClosingBits, vi)
-								closingCount++
-								isAnchor := pInfo.isFleetAnchor != nil && pInfo.isFleetAnchor[origIdx]
-								dup := false
-								for k := range seenAM {
-									if s3MaskEquals(&seenAM[k], m, pInfo.nWords) {
-										dup = true
-										break
-									}
-								}
-								if !dup || isAnchor {
-									if !dup {
-										seenAM = append(seenAM, *m)
-									}
-									candVis = append(candVis, vi)
-								}
-							}
-						}
-					}
-					if closingCount == 0 {
-						continue
-					}
-
-					limitCand := min(4, len(candVis))
-					hasCandBest := false
-					bestCandA, bestCandB := -math.MaxFloat64, -math.MaxFloat64
-					if csp.canFast64 {
-						var testedExact uint64
-						for k := 0; k < limitCand; k++ {
-							rMask := uint64(1) << uint(candVis[k])
-							sol, _, _, hitLim := csp.solveCoUpgrade64Fast(0, nil, nil, i, rMask, nil, in.Slots, s3ModeBestGain, unitValGains, 96, false, 0, 0)
-							if !hitLim {
-								testedExact |= rMask
-							}
-							if eff, ug, okSol := recordCompSol(sol); okSol {
-								if !hasCandBest || eff > bestCandA || (eff == bestCandA && ug > bestCandB) {
-									hasCandBest = true
-									bestCandA, bestCandB = eff, ug
-								}
-							}
-						}
-						remClosing := allClosingBits[0] &^ testedExact
-						if remClosing != 0 {
-							sol, _, _, _ := csp.solveCoUpgrade64Fast(0, nil, nil, i, remClosing, nil, in.Slots, s3ModeBestGain, unitValGains, 96, hasCandBest, bestCandA, bestCandB)
-							recordCompSol(sol)
-						}
-					} else {
-						remBits := s3CloneBits(allClosingBits)
-						for k := 0; k < limitCand; k++ {
-							b := make([]uint64, csp.domWords(i))
-							s3SetBit(b, candVis[k])
-							sol, _, _, hitLim := csp.solveCoUpgradeMultiFast(nil, i, b, nil, in.Slots, s3ModeBestGain, unitValGains, 96, false, 0, 0)
-							if !hitLim {
-								s3ClearBit(remBits, candVis[k])
-							}
-							if eff, ug, okSol := recordCompSol(sol); okSol {
-								if !hasCandBest || eff > bestCandA || (eff == bestCandA && ug > bestCandB) {
-									hasCandBest = true
-									bestCandA, bestCandB = eff, ug
-								}
-							}
-						}
-						if !s3IsZero(remBits) {
-							sol, _, _, _ := csp.solveCoUpgradeMultiFast(nil, i, remBits, nil, in.Slots, s3ModeBestGain, unitValGains, 96, hasCandBest, bestCandA, bestCandB)
-							recordCompSol(sol)
-						}
-					}
+				solveCompForMode(false, varHasPrim, varPrimMasks64, varPrimMasks, unitValPrimGains)
+				if compHasSurp {
+					solveCompForMode(true, varHasSurp, varSurpMasks64, varSurpMasks, unitValSurpGains)
 				}
 				compTxMemo[string(kb)] = cachedTxs
 			}
@@ -2819,50 +3141,7 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 		}
 	}
 
-	// 4. Dynamic Submodular CELF Max-Heap over Plain Transactions & Fleet Shared Hyper-Bundles.
-	hbList := make([]*s3HyperBundle, 0, len(hbBySig))
-	for _, hb := range hbBySig {
-		hbList = append(hbList, hb)
-	}
-	slices.SortFunc(hbList, func(a, b *s3HyperBundle) int {
-		return cmp.Compare(a.sig, b.sig)
-	})
-
-	celfHeap := make(s3CELFHeap, 0, len(plainTxs)+len(hbList))
-	for idx, tx := range plainTxs {
-		if len(tx.moves) <= in.Slots {
-			eff := tx.gain / float64(len(tx.moves))
-			celfHeap = append(celfHeap, s3CELFItem{
-				eff:     eff,
-				totGain: tx.gain,
-				tieType: 1,
-				eco:     tx.eco,
-				tieKey:  tx.did + ":" + tx.sig,
-				idx:     idx,
-				stamp:   0,
-			})
-		}
-	}
-	for idx, hb := range hbList {
-		if len(hb.moves) <= in.Slots {
-			totG := 0.0
-			for _, tx := range hb.txs {
-				totG += tx.gain
-			}
-			eff := totG / float64(len(hb.moves))
-			celfHeap = append(celfHeap, s3CELFItem{
-				eff:     eff,
-				totGain: totG,
-				tieType: 0,
-				eco:     hb.eco,
-				tieKey:  hb.sig,
-				idx:     idx,
-				stamp:   0,
-			})
-		}
-	}
-	heap.Init(&celfHeap)
-
+	// 4. Shared state & dynamic Submodular CELF Max-Heap runner across Passes 1 & 3.
 	lockedMask64ByDek := make([]uint32, nDek)
 	lockedVi64ByDek := make([][32]uint8, nDek)
 	lockedMapByDek := make([]map[string]int, nDek)
@@ -2937,95 +3216,166 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 		return csp.checkAssignmentRule3(trial)
 	}
 
-	for len(celfHeap) > 0 {
-		remSlots := in.Slots - (plainSlots + len(activeSharedSlots))
-		if remSlots <= 0 {
-			break
+	runCELFPool := func(pTxs []s3DepTransaction, hMap map[string]*s3HyperBundle) {
+		if (plainSlots+len(activeSharedSlots)) >= in.Slots || (len(pTxs) == 0 && len(hMap) == 0) {
+			return
 		}
-		item := heap.Pop(&celfHeap).(s3CELFItem)
-		if item.tieType == 1 {
-			tx := &plainTxs[item.idx]
-			if len(tx.moves) > remSlots || !canApplyTx(tx) {
-				continue
-			}
-			csp := cspByDek[tx.dekID]
-			for idx, mv := range tx.moves {
-				recordLockedMove(tx.dekID, csp, tx.varAt(idx), tx.viAt(idx), mv.pkg, mv.origIdx)
-				plainSlots++
-				upgrades = append(upgrades, Upgrade{
-					DeploymentID: tx.did,
-					Ecosystem:    tx.eco,
-					Package:      mv.pkg,
-					Version:      mv.verStr,
+		hbList := make([]*s3HyperBundle, 0, len(hMap))
+		for _, hb := range hMap {
+			hbList = append(hbList, hb)
+		}
+		slices.SortFunc(hbList, func(a, b *s3HyperBundle) int {
+			return cmp.Compare(a.sig, b.sig)
+		})
+
+		celfHeap := make(s3CELFHeap, 0, len(pTxs)+len(hbList))
+		for idx, tx := range pTxs {
+			if len(tx.moves) <= in.Slots {
+				eff := tx.gain / float64(len(tx.moves))
+				celfHeap = append(celfHeap, s3CELFItem{
+					eff:     eff,
+					totGain: tx.gain,
+					tieType: 1,
+					eco:     tx.eco,
+					tieKey:  tx.did + ":" + tx.sig,
+					idx:     idx,
+					stamp:   0,
 				})
 			}
-		} else {
-			hb := hbList[item.idx]
-			incSlots := 0
-			for _, mv := range hb.moves {
-				if _, active := activeSharedSlots[s3SharedIdxKey{eco: hb.eco, pkg: mv.pkg, origIdx: mv.origIdx}]; !active {
-					incSlots++
-				}
-			}
-			if incSlots > remSlots {
-				continue
-			}
-			ecoGen := genByEco[hb.eco]
-			if item.stamp != ecoGen {
-				validG := 0.0
+		}
+		for idx, hb := range hbList {
+			if len(hb.moves) <= in.Slots {
+				totG := 0.0
 				for i := range hb.txs {
 					if canApplyTx(&hb.txs[i]) {
-						validG += hb.txs[i].gain
+						totG += hb.txs[i].gain
 					}
 				}
-				if validG <= 0.0 {
+				if totG <= 0.0 {
 					continue
 				}
-				item.totGain = validG
-				item.eff = validG / max(0.25, float64(incSlots))
-				item.stamp = ecoGen
-				heap.Push(&celfHeap, item)
-				continue
-			}
-
-			addedAny := false
-			for i := range hb.txs {
-				tx := &hb.txs[i]
-				if canApplyTx(tx) {
-					csp := cspByDek[tx.dekID]
-					for idx, mv := range tx.moves {
-						recordLockedMove(tx.dekID, csp, tx.varAt(idx), tx.viAt(idx), mv.pkg, mv.origIdx)
-						upgrades = append(upgrades, Upgrade{
-							DeploymentID: tx.did,
-							Ecosystem:    hb.eco,
-							Package:      mv.pkg,
-							Version:      mv.verStr,
-						})
-					}
-					addedAny = true
-				}
-			}
-			if addedAny {
+				incSlots := 0
 				for _, mv := range hb.moves {
-					activeSharedSlots[s3SharedIdxKey{eco: hb.eco, pkg: mv.pkg, origIdx: mv.origIdx}] = struct{}{}
+					if _, active := activeSharedSlots[s3SharedIdxKey{eco: hb.eco, pkg: mv.pkg, origIdx: mv.origIdx}]; !active {
+						incSlots++
+					}
 				}
-				genByEco[hb.eco] = ecoGen + 1
+				eff := totG / max(0.25, float64(incSlots))
+				celfHeap = append(celfHeap, s3CELFItem{
+					eff:     eff,
+					totGain: totG,
+					tieType: 0,
+					eco:     hb.eco,
+					tieKey:  hb.sig,
+					idx:     idx,
+					stamp:   genByEco[hb.eco],
+				})
+			}
+		}
+		heap.Init(&celfHeap)
+
+		for len(celfHeap) > 0 {
+			remSlots := in.Slots - (plainSlots + len(activeSharedSlots))
+			if remSlots <= 0 {
+				break
+			}
+			item := heap.Pop(&celfHeap).(s3CELFItem)
+			if item.tieType == 1 {
+				tx := &pTxs[item.idx]
+				if len(tx.moves) > remSlots || !canApplyTx(tx) {
+					continue
+				}
+				csp := cspByDek[tx.dekID]
+				for idx, mv := range tx.moves {
+					recordLockedMove(tx.dekID, csp, tx.varAt(idx), tx.viAt(idx), mv.pkg, mv.origIdx)
+					plainSlots++
+					upgrades = append(upgrades, Upgrade{
+						DeploymentID: tx.did,
+						Ecosystem:    tx.eco,
+						Package:      mv.pkg,
+						Version:      mv.verStr,
+					})
+				}
+			} else {
+				hb := hbList[item.idx]
+				incSlots := 0
+				for _, mv := range hb.moves {
+					if _, active := activeSharedSlots[s3SharedIdxKey{eco: hb.eco, pkg: mv.pkg, origIdx: mv.origIdx}]; !active {
+						incSlots++
+					}
+				}
+				if incSlots > remSlots {
+					continue
+				}
+				ecoGen := genByEco[hb.eco]
+				if item.stamp != ecoGen {
+					validG := 0.0
+					for i := range hb.txs {
+						if canApplyTx(&hb.txs[i]) {
+							validG += hb.txs[i].gain
+						}
+					}
+					if validG <= 0.0 {
+						continue
+					}
+					item.totGain = validG
+					item.eff = validG / max(0.25, float64(incSlots))
+					item.stamp = ecoGen
+					heap.Push(&celfHeap, item)
+					continue
+				}
+
+				addedAny := false
+				for i := range hb.txs {
+					tx := &hb.txs[i]
+					if canApplyTx(tx) {
+						csp := cspByDek[tx.dekID]
+						for idx, mv := range tx.moves {
+							recordLockedMove(tx.dekID, csp, tx.varAt(idx), tx.viAt(idx), mv.pkg, mv.origIdx)
+							upgrades = append(upgrades, Upgrade{
+								DeploymentID: tx.did,
+								Ecosystem:    hb.eco,
+								Package:      mv.pkg,
+								Version:      mv.verStr,
+							})
+						}
+						addedAny = true
+					}
+				}
+				if addedAny {
+					newShared := false
+					for _, mv := range hb.moves {
+						sk := s3SharedIdxKey{eco: hb.eco, pkg: mv.pkg, origIdx: mv.origIdx}
+						if _, existed := activeSharedSlots[sk]; !existed {
+							activeSharedSlots[sk] = struct{}{}
+							newShared = true
+						}
+					}
+					if newShared {
+						genByEco[hb.eco]++
+					}
+				}
 			}
 		}
 	}
 
-	// 5. Free 0-Slot Ride-Along Pass.
-	if len(activeSharedSlots) > 0 {
+	runFreeRideAlongs := func(depTxsByDek [][]s3DepTransaction) {
+		if len(activeSharedSlots) == 0 || len(depTxsByDek) == 0 {
+			return
+		}
 		for dekID, dek := range eligDepEcos {
 			if dek.eco == EcoPlain {
 				continue
 			}
-			txs := allDepTxs[dekID]
+			txs := depTxsByDek[dekID]
 			if len(txs) == 0 {
 				continue
 			}
 			slices.SortFunc(txs, func(a, b s3DepTransaction) int {
-				return cmp.Compare(b.gain, a.gain)
+				if a.gain != b.gain {
+					return cmp.Compare(b.gain, a.gain)
+				}
+				return cmp.Compare(a.sig, b.sig)
 			})
 			csp := cspByDek[dekID]
 			did := eligList[dek.depIdx].did
@@ -3053,7 +3403,11 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 		}
 	}
 
-	// 6. Exhaustive Exact Stage 3 Rule 4 Completion Pass (single pre-sort + O(1) bitmask closing & component memo).
+	// Pass 1: Primary CELF (Unaccepted + Imminent Pre-Window/Pre-Freeze Cliffs) & 0-Slot Shared Ride-Alongs.
+	runCELFPool(plainTxs, hbBySig)
+	runFreeRideAlongs(allDepTxs)
+
+	// Pass 2: Exhaustive Exact Stage 4 Rule 4 Completion Pass (strictly over exposures NOT accepted on in.Day).
 	if (plainSlots + len(activeSharedSlots)) < in.Slots {
 		type weightedDepPkg struct {
 			maxWeight   int64
@@ -3082,6 +3436,9 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 			meta := &eligList[dek.depIdx]
 			depBase := dek.depIdx * nAllPkgs
 			for rVar, pid := range csp.pkgIDs {
+				if (depPkgFlagsFlat[depBase+pid] & s4FlagHasUnacc) == 0 {
+					continue
+				}
 				head := headFlat[depBase+pid]
 				if head == 0 || len(csp.valOrigIdx[rVar]) <= 1 || isPkgLocked(dekID, csp, rVar, csp.pkgs[rVar]) {
 					continue
@@ -3091,8 +3448,15 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 				var cMask64 uint64
 				var cMask s3AdvMask
 				for cur := head; cur != 0; cur = nextExp[cur-1] {
-					e := &in.OpenExposures[cur-1]
-					adv := in.Advisories[e.AdvisoryID]
+					idxE := cur - 1
+					if expAccEnd[idxE] != 0 {
+						continue
+					}
+					e := &in.OpenExposures[idxE]
+					adv, okAdv := in.Advisories[e.AdvisoryID]
+					if !okAdv || adv.WithdrawnDay != nil {
+						continue
+					}
 					w := ComputeExposureWeight(meta.crit, adv.Severity, adv.ExploitedDay, e.FixBy, in.Day)
 					if w > maxW {
 						maxW = w
@@ -3131,8 +3495,14 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 					for vi := 1; vi < nVals; vi++ {
 						vCand := csp.valVer[rVar][vi]
 						for cur := head; cur != 0; cur = nextExp[cur-1] {
+							if expAccEnd[cur-1] != 0 {
+								continue
+							}
 							e := &in.OpenExposures[cur-1]
-							adv := in.Advisories[e.AdvisoryID]
+							adv, okAdv := in.Advisories[e.AdvisoryID]
+							if !okAdv || adv.WithdrawnDay != nil {
+								continue
+							}
 							if !adv.MatchesVersion(vCand) {
 								s3SetBit(closingBits, vi)
 								hasClose = true
@@ -3171,7 +3541,6 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 				return cmp.Compare(a.pkg, b.pkg)
 			})
 
-			sharedGenByEco := make(map[string]int, 4)
 			failedStep6MaxRem := make(map[string]int, 128)
 
 			for (plainSlots + len(activeSharedSlots)) < in.Slots {
@@ -3187,7 +3556,7 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 						continue
 					}
 
-					ecoSGen := sharedGenByEco[wp.eco]
+					ecoSGen := genByEco[wp.eco]
 					mb := appendS3DepStateSigFast(
 						keyBuf[:0],
 						csp,
@@ -3247,7 +3616,7 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 								sk := s3SharedIdxKey{eco: wp.eco, pkg: mv.pkg, origIdx: mv.origIdx}
 								if _, existed := activeSharedSlots[sk]; !existed {
 									activeSharedSlots[sk] = struct{}{}
-									sharedGenByEco[wp.eco]++
+									genByEco[wp.eco]++
 								}
 							}
 							upgrades = append(upgrades, Upgrade{
@@ -3269,6 +3638,15 @@ func computeOptimizedStage3Plan(in PlanInput) []Upgrade {
 					break
 				}
 			}
+		}
+	}
+
+	// Pass 3: Post-Rule-4 0-Slot Ride-Alongs & Surplus-Slot CELF Pre-Patching of Expiring Accepted Exposures.
+	if hasAnyExpiringAcc {
+		runFreeRideAlongs(rideAlongAccTxs)
+		if (plainSlots + len(activeSharedSlots)) < in.Slots {
+			runCELFPool(surplusPlainTxs, surplusHBBySig)
+			runFreeRideAlongs(rideAlongAccTxs)
 		}
 	}
 
