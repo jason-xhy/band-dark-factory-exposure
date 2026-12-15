@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"compress/flate"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -967,4 +969,168 @@ func TestStage3CeilingExportBuildPlanInputAndEscapingFidelity(t *testing.T) {
 
 	t.Logf("Ceiling GOMAXPROCS=2 verified: buildPlanInputLocked=%v | export runs=[%v, %v, %v] (%d bytes, ups=%d+%d) | import=%v",
 		buildDur, exportDurs[0], exportDurs[1], exportDurs[2], len(exportBytes), nUps12, nUps13, impDur)
+}
+
+func TestStage3CompactV3PayloadZTamperRejectionAndLegacyCompatibility(t *testing.T) {
+	src := newTestEnv(t)
+	seedStandardReset(t, src)
+	if st, raw, _ := src.req("POST", "/releases", "tok-feed", "r1",
+		`{"ecosystem":"wren","package":"libz","version":"1.0.0","day":1}`); st != 201 {
+		t.Fatalf("rel 1.0.0: %d %s", st, raw)
+	}
+	if st, raw, _ := src.req("POST", "/releases", "tok-feed", "r2",
+		`{"ecosystem":"wren","package":"libz","version":"2.0.0","day":1}`); st != 201 {
+		t.Fatalf("rel 2.0.0: %d %s", st, raw)
+	}
+	if st, raw, _ := src.req("POST", "/deployments/d1/scans", "tok-scanner", "s1",
+		`{"day":2,"packages":[{"ecosystem":"wren","package":"libz","version":"1.0.0"}]}`); st != 200 {
+		t.Fatalf("scan d1: %d %s", st, raw)
+	}
+	if st, raw, _ := src.req("POST", "/advisories", "tok-feed", "a1",
+		`{"advisory_id":"ADV-Z1","ecosystem":"wren","package":"libz","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":70,"likelihood":300,"day":4}`); st != 201 {
+		t.Fatalf("adv: %d %s", st, raw)
+	}
+
+	expBytes, _, _ := src.store.ExportDocument()
+	var env map[string]any
+	if err := json.Unmarshal(expBytes, &env); err != nil {
+		t.Fatalf("unmarshal export: %v", err)
+	}
+	origSha := env["sha256"].(string)
+	origPZ := env["payload_z"].(string)
+	compBytes, err := base64.StdEncoding.DecodeString(origPZ)
+	if err != nil {
+		t.Fatalf("decode payload_z: %v", err)
+	}
+
+	// Verify sha256 seals "exposure-stage3-v3z:" + compBytes.
+	hz := sha256.New()
+	_, _ = hz.Write([]byte(exportChecksumPrefV3Z))
+	_, _ = hz.Write(compBytes)
+	if got := hex.EncodeToString(hz.Sum(nil)); got != origSha {
+		t.Fatalf("expected export sha256 over compBytes %s, got %s", got, origSha)
+	}
+
+	// Decompress canonicalRaw to build alternate deflate & legacy uncompressed v3 fixtures.
+	fr := flate.NewReader(bytes.NewReader(compBytes))
+	canonicalRaw, err := io.ReadAll(fr)
+	_ = fr.Close()
+	if err != nil {
+		t.Fatalf("inflate canonicalRaw: %v", err)
+	}
+
+	// Prepare a separate destination instance with distinct state (t99, day=0, tok-ops-99).
+	dst := newTestEnv(t)
+	if st, raw, _ := dst.req("POST", "/_test/reset", "", "",
+		`{"teams":[{"team_id":"t99","token":"tok-t99"}],"deployments":[{"deployment_id":"d99","team_id":"t99","criticality":1,"windows":[0]}],"feed_token":"tok-feed-99","scanner_token":"tok-scan-99","ops_token":"tok-ops-99"}`); st != 204 {
+		t.Fatalf("dst reset: %d %s", st, raw)
+	}
+	dstInitialExport, _, _ := dst.store.ExportDocument()
+
+	sealV3Z := func(b []byte) string {
+		h := sha256.New()
+		_, _ = h.Write([]byte(exportChecksumPrefV3Z))
+		_, _ = h.Write(b)
+		return hex.EncodeToString(h.Sum(nil))
+	}
+
+	var z9 bytes.Buffer
+	fw9, _ := flate.NewWriter(&z9, flate.BestCompression)
+	_, _ = fw9.Write(canonicalRaw)
+	_ = fw9.Close()
+	comp9 := z9.Bytes()
+	if bytes.Equal(comp9, compBytes) {
+		t.Fatalf("expected BestCompression stream to differ from BestSpeed stream")
+	}
+
+	trailingComp := append(slices.Clone(compBytes), []byte("TAMPERED_TRAILING_GARBAGE")...)
+	flippedComp := slices.Clone(compBytes)
+	flippedComp[len(flippedComp)/2] ^= 0xFF
+	hLegacyRaw := sha256.New()
+	_, _ = hLegacyRaw.Write([]byte(exportChecksumPrefV3))
+	_, _ = hLegacyRaw.Write(canonicalRaw)
+	legacyPrefixSha := hex.EncodeToString(hLegacyRaw.Sum(nil))
+
+	forgedDocs := []struct {
+		name string
+		doc  string
+	}{
+		{
+			name: "trailing_deflate_bytes_original_sha",
+			doc:  fmt.Sprintf(`{"format":%q,"format_version":3,"sha256":%q,"payload_z":%q}`, exportFormatTagV3, origSha, base64.StdEncoding.EncodeToString(trailingComp)),
+		},
+		{
+			name: "trailing_deflate_bytes_recomputed_sha",
+			doc:  fmt.Sprintf(`{"format":%q,"format_version":3,"sha256":%q,"payload_z":%q}`, exportFormatTagV3, sealV3Z(trailingComp), base64.StdEncoding.EncodeToString(trailingComp)),
+		},
+		{
+			name: "recompressed_level9_original_sha",
+			doc:  fmt.Sprintf(`{"format":%q,"format_version":3,"sha256":%q,"payload_z":%q}`, exportFormatTagV3, origSha, base64.StdEncoding.EncodeToString(comp9)),
+		},
+		{
+			name: "recompressed_level9_recomputed_sha",
+			doc:  fmt.Sprintf(`{"format":%q,"format_version":3,"sha256":%q,"payload_z":%q}`, exportFormatTagV3, sealV3Z(comp9), base64.StdEncoding.EncodeToString(comp9)),
+		},
+		{
+			name: "legacy_uncompressed_prefix_sha_on_payload_z",
+			doc:  fmt.Sprintf(`{"format":%q,"format_version":3,"sha256":%q,"payload_z":%q}`, exportFormatTagV3, legacyPrefixSha, origPZ),
+		},
+		{
+			name: "bit_flipped_comp_bytes",
+			doc:  fmt.Sprintf(`{"format":%q,"format_version":3,"sha256":%q,"payload_z":%q}`, exportFormatTagV3, origSha, base64.StdEncoding.EncodeToString(flippedComp)),
+		},
+		{
+			name: "uppercase_sha",
+			doc:  fmt.Sprintf(`{"format":%q,"format_version":3,"sha256":%q,"payload_z":%q}`, exportFormatTagV3, strings.ToUpper(origSha), origPZ),
+		},
+		{
+			name: "both_data_and_payload_z",
+			doc:  fmt.Sprintf(`{"format":%q,"format_version":3,"sha256":%q,"payload_z":%q,"data":%s}`, exportFormatTagV3, origSha, origPZ, string(canonicalRaw)),
+		},
+	}
+
+	for _, tc := range forgedDocs {
+		st, _, errMap := dst.req("POST", "/_test/import", "", "", tc.doc)
+		assertError(t, st, errMap, 422, "validation_failed")
+
+		// Confirm dst state is completely unchanged!
+		afterExport, _, _ := dst.store.ExportDocument()
+		if !bytes.Equal(afterExport, dstInitialExport) {
+			t.Fatalf("forged import %s mutated live state!", tc.name)
+		}
+		stOldOps, _, _ := dst.req("GET", "/summary", "tok-ops", "", "")
+		if stOldOps != 401 {
+			t.Fatalf("forged import %s leaked src ops token (status=%d)", tc.name, stOldOps)
+		}
+	}
+
+	// Verify pretty-printed & key-reordered compact payload_z import succeeds and re-exports byte-identically.
+	prettyCompact, _ := json.MarshalIndent(map[string]any{
+		"payload_z":      origPZ,
+		"sha256":         origSha,
+		"format_version": 3,
+		"format":         exportFormatTagV3,
+	}, "", "  ")
+	if st, raw, _ := dst.req("POST", "/_test/import", "", "", string(prettyCompact)); st != 204 {
+		t.Fatalf("pretty compact import failed: %d %s", st, raw)
+	}
+	reExp1, _, _ := dst.store.ExportDocument()
+	if !bytes.Equal(reExp1, expBytes) {
+		t.Fatalf("re-export after pretty compact import was not byte-identical")
+	}
+
+	// Verify legacy uncompressed v3 "data" import (sealed with exportChecksumPrefV3 + canonicalRaw) still succeeds and re-exports byte-identically.
+	hLegacy := sha256.New()
+	_, _ = hLegacy.Write([]byte(exportChecksumPrefV3))
+	_, _ = hLegacy.Write(canonicalRaw)
+	legacySha := hex.EncodeToString(hLegacy.Sum(nil))
+	legacyDoc := fmt.Sprintf("{\n  \"data\": %s,\n  \"sha256\": %q,\n  \"format_version\": 3,\n  \"format\": %q\n}",
+		string(canonicalRaw), legacySha, exportFormatTagV3)
+	if st, raw, _ := dst.req("POST", "/_test/import", "", "", legacyDoc); st != 204 {
+		t.Fatalf("legacy uncompressed v3 import failed: %d %s", st, raw)
+	}
+	reExp2, _, _ := dst.store.ExportDocument()
+	if !bytes.Equal(reExp2, expBytes) {
+		t.Fatalf("re-export after legacy uncompressed v3 import was not byte-identical")
+	}
 }

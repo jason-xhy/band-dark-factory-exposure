@@ -26,9 +26,10 @@ const (
 	walMagic             uint32 = 0x45585033 // "EXP3"
 	maxWalPayloadSize    uint32 = 64 * 1024 * 1024
 	walCompactThreshold  int    = 2500
-	exportFormatTagV3    string = "exposure-stage-3-snapshot"
-	exportFormatVerV3    int64  = 3
-	exportChecksumPrefV3 string = "exposure-stage3-v3:"
+	exportFormatTagV3     string = "exposure-stage-3-snapshot"
+	exportFormatVerV3     int64  = 3
+	exportChecksumPrefV3  string = "exposure-stage3-v3:"
+	exportChecksumPrefV3Z string = "exposure-stage3-v3z:"
 
 	exportFormatTagV2    string = "exposure-stage-2-snapshot"
 	exportFormatVerV2    int64  = 2
@@ -1481,30 +1482,40 @@ var flateBestSpeedPool = sync.Pool{
 	},
 }
 
-func compressAndWrapExportV3(canonicalRaw []byte) ([]byte, error) {
-	h := sha256.New()
-	_, _ = h.Write([]byte(exportChecksumPrefV3))
-	_, _ = h.Write(canonicalRaw)
-	var sum [32]byte
-	h.Sum(sum[:0])
-	var hexSum [64]byte
-	hex.Encode(hexSum[:], sum[:])
-
+func deflateCanonicalExportV3(canonicalRaw []byte) ([]byte, error) {
 	var zBuf bytes.Buffer
 	zBuf.Grow(len(canonicalRaw)/8 + 512)
 	fw := flateBestSpeedPool.Get().(*flate.Writer)
 	fw.Reset(&zBuf)
 	if _, err := fw.Write(canonicalRaw); err != nil {
+		fw.Reset(io.Discard)
 		flateBestSpeedPool.Put(fw)
 		return nil, err
 	}
 	if err := fw.Close(); err != nil {
+		fw.Reset(io.Discard)
 		flateBestSpeedPool.Put(fw)
 		return nil, err
 	}
+	fw.Reset(io.Discard)
 	flateBestSpeedPool.Put(fw)
+	return zBuf.Bytes(), nil
+}
 
-	compBytes := zBuf.Bytes()
+func compressAndWrapExportV3(canonicalRaw []byte) ([]byte, error) {
+	compBytes, err := deflateCanonicalExportV3(canonicalRaw)
+	if err != nil {
+		return nil, err
+	}
+
+	h := sha256.New()
+	_, _ = h.Write([]byte(exportChecksumPrefV3Z))
+	_, _ = h.Write(compBytes)
+	var sum [32]byte
+	h.Sum(sum[:0])
+	var hexSum [64]byte
+	hex.Encode(hexSum[:], sum[:])
+
 	b64Len := base64.StdEncoding.EncodedLen(len(compBytes))
 	out := make([]byte, 0, 160+b64Len)
 	out = append(out, `{"format":"`...)
@@ -1578,18 +1589,23 @@ func ParseAndVerifyImportDocument(raw []byte) (SnapshotData, error) {
 		if err != nil || base64.StdEncoding.EncodeToString(compBytes) != payloadZ {
 			return SnapshotData{}, fmt.Errorf("invalid base64 in export payload_z")
 		}
-		fr := flate.NewReader(bytes.NewReader(compBytes))
-		canonicalRaw, readErr := io.ReadAll(io.LimitReader(fr, maxImportBodyBytes+1))
-		closeErr := fr.Close()
-		if readErr != nil || closeErr != nil || int64(len(canonicalRaw)) > maxImportBodyBytes {
-			return SnapshotData{}, fmt.Errorf("corrupt compressed export payload")
-		}
 		h := sha256.New()
-		_, _ = h.Write([]byte(exportChecksumPrefV3))
-		_, _ = h.Write(canonicalRaw)
+		_, _ = h.Write([]byte(exportChecksumPrefV3Z))
+		_, _ = h.Write(compBytes)
 		expectedSha := hex.EncodeToString(h.Sum(nil))
 		if subtle.ConstantTimeCompare([]byte(gotSha), []byte(expectedSha)) != 1 {
 			return SnapshotData{}, fmt.Errorf("stage-3 export checksum mismatch")
+		}
+		br := bytes.NewReader(compBytes)
+		fr := flate.NewReader(br)
+		canonicalRaw, readErr := io.ReadAll(io.LimitReader(fr, maxImportBodyBytes+1))
+		closeErr := fr.Close()
+		if readErr != nil || closeErr != nil || int64(len(canonicalRaw)) > maxImportBodyBytes || br.Len() != 0 {
+			return SnapshotData{}, fmt.Errorf("corrupt compressed export payload")
+		}
+		reCompBytes, err := deflateCanonicalExportV3(canonicalRaw)
+		if err != nil || !bytes.Equal(reCompBytes, compBytes) {
+			return SnapshotData{}, fmt.Errorf("non-canonical compressed export payload")
 		}
 		var parsedData SnapshotData
 		if err := json.Unmarshal(canonicalRaw, &parsedData); err != nil {
