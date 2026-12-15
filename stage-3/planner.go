@@ -168,7 +168,7 @@ type sharedSlotKey struct {
 // Optimizer UI can replace or extend ComputePlan with a Stage 3 multi-day / submodular
 // dependency-aware policy while relying on ValidatePlan and ComputeBaselinePlan.
 func ComputePlan(in PlanInput) []Upgrade {
-	return ComputeBaselinePlan(in)
+	return computeOptimizedStage3Plan(in)
 }
 
 // CanAddSingleUpgradeRule3 checks whether adding the single upgrade (dep.DeploymentID, eco, pkg -> rel)
