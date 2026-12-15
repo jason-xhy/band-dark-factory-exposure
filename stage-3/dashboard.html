@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Exposure — Fleet Operations Dashboard</title>
+  <title>Exposure — Fleet Operations &amp; Dependency Posture</title>
   <link rel="icon" href="data:,">
   <style>
     :root {
@@ -29,6 +29,9 @@
       --ok-bg: #f0f9ff;
       --ok-border: #bae6fd;
       --ok-text: #0369a1;
+      --hist-bg: #f5f3ff;
+      --hist-border: #ddd6fe;
+      --hist-text: #6d28d9;
       --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
       --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.07);
       --radius-md: 8px;
@@ -64,7 +67,7 @@
     }
 
     .topbar-inner {
-      max-width: 1240px;
+      max-width: 1280px;
       margin: 0 auto;
       display: flex;
       flex-wrap: wrap;
@@ -152,6 +155,11 @@
       white-space: nowrap;
     }
 
+    .btn-sm {
+      padding: 0.38rem 0.7rem;
+      font-size: 0.8rem;
+    }
+
     .btn:focus-visible {
       outline: 2px solid #38bdf8;
       outline-offset: 2px;
@@ -181,20 +189,55 @@
       background-color: #475569;
     }
 
+    .btn-outline {
+      background-color: var(--bg-surface);
+      border-color: var(--border-strong);
+      color: var(--text-secondary);
+    }
+
+    .btn-outline:hover:not(:disabled) {
+      background-color: #f1f5f9;
+      color: var(--text-primary);
+    }
+
     .container {
-      max-width: 1240px;
+      max-width: 1280px;
       margin: 1.5rem auto 3rem;
       padding: 0 1.5rem;
     }
 
     .status-bar {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      min-height: 1.5rem;
+      gap: 0.5rem;
+      min-height: 1.6rem;
       margin-bottom: 0.75rem;
       font-size: 0.82rem;
       color: var(--text-muted);
+    }
+
+    .mode-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.18rem 0.62rem;
+      border-radius: 999px;
+      font-weight: 600;
+      font-size: 0.77rem;
+    }
+
+    .mode-live {
+      background-color: #ecfdf5;
+      border: 1px solid #a7f3d0;
+      color: #047857;
+    }
+
+    .mode-history {
+      background-color: var(--hist-bg);
+      border: 1px solid var(--hist-border);
+      color: var(--hist-text);
     }
 
     .loading-pill {
@@ -261,7 +304,7 @@
 
     .welcome-card p {
       margin: 0 auto;
-      max-width: 520px;
+      max-width: 540px;
       font-size: 0.92rem;
       color: var(--text-secondary);
     }
@@ -341,11 +384,12 @@
       flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 0.75rem;
+      gap: 0.85rem;
     }
 
     .panel-title-group {
       display: flex;
+      flex-wrap: wrap;
       align-items: baseline;
       gap: 0.65rem;
     }
@@ -362,34 +406,59 @@
       color: var(--text-muted);
     }
 
+    .toolbar-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.85rem;
+    }
+
     .filter-group {
       display: flex;
       align-items: center;
-      gap: 0.5rem;
+      gap: 0.45rem;
     }
 
     .filter-label {
-      font-size: 0.82rem;
+      font-size: 0.81rem;
       font-weight: 600;
       color: var(--text-secondary);
+      white-space: nowrap;
     }
 
-    .eco-select {
-      padding: 0.42rem 0.75rem;
+    .eco-select, .asof-input {
+      padding: 0.4rem 0.7rem;
       border-radius: var(--radius-md);
       border: 1px solid var(--border-strong);
       background-color: var(--bg-surface);
       color: var(--text-primary);
-      font-family: var(--font-sans);
-      font-size: 0.85rem;
+      font-size: 0.84rem;
       font-weight: 500;
+    }
+
+    .eco-select {
+      font-family: var(--font-sans);
       cursor: pointer;
     }
 
-    .eco-select:focus {
+    .asof-input {
+      width: 88px;
+      font-family: var(--font-mono);
+    }
+
+    .eco-select:focus, .asof-input:focus {
       outline: none;
       border-color: var(--accent);
       box-shadow: 0 0 0 3px var(--accent-focus);
+    }
+
+    .asof-hint {
+      padding: 0.55rem 1.25rem;
+      background-color: var(--warn-bg);
+      border-bottom: 1px solid var(--warn-border);
+      color: var(--warn-text);
+      font-size: 0.82rem;
+      font-weight: 500;
     }
 
     .table-wrap {
@@ -405,7 +474,7 @@
     }
 
     .exp-table th {
-      padding: 0.75rem 1.15rem;
+      padding: 0.75rem 1.1rem;
       font-size: 0.76rem;
       font-weight: 700;
       color: var(--text-muted);
@@ -415,7 +484,7 @@
     }
 
     .exp-table td {
-      padding: 0.78rem 1.15rem;
+      padding: 0.76rem 1.1rem;
       border-bottom: 1px solid var(--border-light);
       vertical-align: middle;
       color: var(--text-primary);
@@ -444,6 +513,30 @@
       border: 1px solid #cbd5e1;
       border-radius: 6px;
       padding: 0.18rem 0.55rem;
+    }
+
+    .via-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.3rem;
+      align-items: center;
+    }
+
+    .via-chip {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 0.77rem;
+      font-weight: 500;
+      color: #334155;
+      background-color: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 5px;
+      padding: 0.1rem 0.45rem;
+    }
+
+    .via-empty {
+      color: var(--text-muted);
+      font-size: 0.8rem;
     }
 
     .state-badge {
@@ -495,7 +588,7 @@
         </svg>
         <div>
           <h1 class="brand-title">Exposure Operations</h1>
-          <p class="brand-subtitle">Fleet Vulnerability &amp; Patch Posture</p>
+          <p class="brand-subtitle">Fleet Vulnerability, Dependency Reachability &amp; Historical Posture</p>
         </div>
       </div>
 
@@ -522,7 +615,10 @@
 
   <main class="container">
     <div class="status-bar" aria-live="polite">
-      <span id="status-meta"></span>
+      <div style="display:flex;align-items:center;gap:0.6rem;flex-wrap:wrap;">
+        <span id="mode-badge" class="mode-pill mode-live" hidden>Live Fleet</span>
+        <span id="status-meta"></span>
+      </div>
       <span id="loading-indicator" class="loading-pill" hidden>
         <span class="spinner" aria-hidden="true"></span>
         <span>Loading fleet state…</span>
@@ -538,13 +634,13 @@
 
     <section id="welcome-panel" class="welcome-card">
       <h2>Authenticate to View Fleet Posture</h2>
-      <p>Enter a valid operations bearer token above and select <strong>Open Fleet</strong> to inspect live fleet risk, SLA deadlines, and open package exposures across ecosystems.</p>
+      <p>Enter a valid operations bearer token above and select <strong>Open Fleet</strong> to inspect live or historical fleet risk, top-level dependency origins, and open exposures across ecosystems.</p>
     </section>
 
     <section id="fleet-panel" hidden>
       <div class="kpi-grid" aria-label="Fleet summary metrics">
         <div class="kpi-card">
-          <div class="kpi-label">Current Day</div>
+          <div class="kpi-label">Day</div>
           <div class="kpi-value" data-testid="summary-day" id="val-day"></div>
         </div>
         <div class="kpi-card">
@@ -571,17 +667,41 @@
             <h2 class="panel-title">Open Exposures</h2>
             <span class="panel-caption" id="exposures-caption">First 50 matching exposures</span>
           </div>
-          <div class="filter-group">
-            <label class="filter-label" for="eco-filter">Ecosystem</label>
-            <select id="eco-filter" class="eco-select" data-testid="exposures-ecosystem">
-              <option value="">All ecosystems</option>
-              <option value="plain">plain</option>
-              <option value="wren">wren</option>
-              <option value="heron">heron</option>
-              <option value="crane">crane</option>
-            </select>
+
+          <div class="toolbar-controls">
+            <div class="filter-group">
+              <label class="filter-label" for="asof-day-input">As-Of Day</label>
+              <input
+                id="asof-day-input"
+                class="asof-input"
+                type="text"
+                inputmode="numeric"
+                placeholder="Latest"
+                autocomplete="off"
+                data-testid="dashboard-as-of"
+              >
+              <button type="button" class="btn btn-outline btn-sm" id="btn-asof-apply" data-testid="dashboard-as-of-apply">
+                View Day
+              </button>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-asof-live" data-testid="dashboard-as-of-live" hidden>
+                Live
+              </button>
+            </div>
+
+            <div class="filter-group">
+              <label class="filter-label" for="eco-filter">Ecosystem</label>
+              <select id="eco-filter" class="eco-select" data-testid="exposures-ecosystem">
+                <option value="">All ecosystems</option>
+                <option value="plain">plain</option>
+                <option value="wren">wren</option>
+                <option value="heron">heron</option>
+                <option value="crane">crane</option>
+              </select>
+            </div>
           </div>
         </div>
+
+        <div id="asof-hint" class="asof-hint" hidden></div>
 
         <div class="table-wrap">
           <table class="exp-table" aria-label="Open exposures">
@@ -591,6 +711,7 @@
                 <th scope="col">Advisory</th>
                 <th scope="col">Ecosystem &amp; Package</th>
                 <th scope="col">Running Version</th>
+                <th scope="col">Top-Level Via</th>
                 <th scope="col">Fix-By Day</th>
                 <th scope="col">State</th>
               </tr>
@@ -600,7 +721,7 @@
         </div>
 
         <div id="exposures-empty" class="empty-exposures" hidden>
-          No open exposures match the selected ecosystem filter.
+          No open exposures match the selected filter.
         </div>
       </div>
     </section>
@@ -614,8 +735,13 @@
       var btnOpen = document.getElementById("btn-open");
       var btnRefresh = document.getElementById("btn-refresh");
       var ecoSelect = document.getElementById("eco-filter");
+      var asofInput = document.getElementById("asof-day-input");
+      var btnAsofApply = document.getElementById("btn-asof-apply");
+      var btnAsofLive = document.getElementById("btn-asof-live");
+      var asofHint = document.getElementById("asof-hint");
 
       var loadingEl = document.getElementById("loading-indicator");
+      var modeBadge = document.getElementById("mode-badge");
       var statusMeta = document.getElementById("status-meta");
       var errorBox = document.getElementById("error-box");
       var errorText = document.getElementById("error-text");
@@ -633,11 +759,15 @@
       var exposuresCaption = document.getElementById("exposures-caption");
 
       var activeToken = "";
+      var activeAsOf = "";
       var hasOpened = false;
       var requestCounter = 0;
 
       function clearFleetDOM() {
         fleetPanel.hidden = true;
+        modeBadge.hidden = true;
+        asofHint.hidden = true;
+        asofHint.textContent = "";
         exposuresTbody.replaceChildren();
         exposuresEmpty.hidden = true;
         valDay.textContent = "";
@@ -647,7 +777,7 @@
         valRisk.textContent = "";
       }
 
-      function showError(msg) {
+      function showAuthError(msg) {
         clearFleetDOM();
         welcomePanel.hidden = true;
         statusMeta.textContent = "";
@@ -694,6 +824,25 @@
         tdVer.appendChild(spanVer);
         tr.appendChild(tdVer);
 
+        var tdVia = document.createElement("td");
+        if (Array.isArray(exp.via) && exp.via.length > 0) {
+          var viaWrap = document.createElement("div");
+          viaWrap.className = "via-list";
+          for (var k = 0; k < exp.via.length; k++) {
+            var chip = document.createElement("span");
+            chip.className = "via-chip";
+            chip.textContent = String(exp.via[k]);
+            viaWrap.appendChild(chip);
+          }
+          tdVia.appendChild(viaWrap);
+        } else {
+          var emptySpan = document.createElement("span");
+          emptySpan.className = "via-empty";
+          emptySpan.textContent = "—";
+          tdVia.appendChild(emptySpan);
+        }
+        tr.appendChild(tdVia);
+
         var tdDue = document.createElement("td");
         tdDue.className = "mono-cell";
         var spanDue = document.createElement("span");
@@ -713,24 +862,29 @@
         return tr;
       }
 
-      async function loadFleet(tokenToUse, ecosystemToUse) {
+      async function loadFleet(tokenToUse, ecosystemToUse, asOfToUse) {
         var reqId = ++requestCounter;
 
         if (!tokenToUse) {
-          showError("Authentication failed: an operations bearer token is required.");
+          showAuthError("Authentication failed: an operations bearer token is required.");
           return;
         }
 
         loadingEl.hidden = false;
         var authHeaders = { "Authorization": "Bearer " + tokenToUse };
+        var sumUrl = "/summary";
         var expUrl = "/exposures?limit=50";
         if (ecosystemToUse !== "") {
           expUrl += "&ecosystem=" + encodeURIComponent(ecosystemToUse);
         }
+        if (asOfToUse !== "") {
+          sumUrl += "?as_of=" + encodeURIComponent(asOfToUse);
+          expUrl += "&as_of=" + encodeURIComponent(asOfToUse);
+        }
 
         try {
           var responses = await Promise.all([
-            fetch("/summary", { method: "GET", headers: authHeaders, cache: "no-store" }),
+            fetch(sumUrl, { method: "GET", headers: authHeaders, cache: "no-store" }),
             fetch(expUrl, { method: "GET", headers: authHeaders, cache: "no-store" })
           ]);
 
@@ -750,14 +904,23 @@
                 errMsg = errPayload.error.message;
               }
             } catch (_) {
-              // ignore JSON parse errors on error payload
+              // ignore JSON parse errors
             }
+
+            if (badRes.status === 422 && asOfToUse !== "" && !fleetPanel.hidden) {
+              // Valid ops token, but requested historical as_of day is outside recorded history range:
+              // keep dashboard-error strictly for non-ops token errors and show inline as_of notice!
+              asofHint.textContent = "Requested as_of day " + asOfToUse + " is outside recorded history." + (errMsg ? " (" + errMsg + ")" : "");
+              asofHint.hidden = false;
+              return;
+            }
+
             if (badRes.status === 401) {
-              showError("Authentication failed (401): invalid or unknown operations token." + (errMsg ? " (" + errMsg + ")" : ""));
+              showAuthError("Authentication failed (401): invalid or unknown operations token." + (errMsg ? " (" + errMsg + ")" : ""));
             } else if (badRes.status === 403) {
-              showError("Access denied (403): operations token required to view the fleet dashboard." + (errMsg ? " (" + errMsg + ")" : ""));
+              showAuthError("Access denied (403): operations token required to view the fleet dashboard." + (errMsg ? " (" + errMsg + ")" : ""));
             } else {
-              showError("Unable to load fleet state (HTTP " + badRes.status + ")." + (errMsg ? " " + errMsg : ""));
+              showAuthError("Unable to load fleet state (HTTP " + badRes.status + ")." + (errMsg ? " " + errMsg : ""));
             }
             return;
           }
@@ -771,7 +934,10 @@
 
           errorBox.hidden = true;
           errorText.textContent = "";
+          asofHint.hidden = true;
+          asofHint.textContent = "";
           welcomePanel.hidden = true;
+          activeAsOf = asOfToUse;
 
           valDay.textContent = String(summaryData.day);
           valOpen.textContent = String(summaryData.open_exposures);
@@ -791,14 +957,25 @@
           exposuresCaption.textContent = exposuresData.has_more
             ? "Showing first " + list.length + " exposures (" + filterName + ")"
             : "Showing " + list.length + " exposure" + (list.length === 1 ? "" : "s") + " (" + filterName + ")";
-          statusMeta.textContent = "Fleet synchronized (day " + String(summaryData.day) + ")";
 
+          if (activeAsOf !== "") {
+            modeBadge.className = "mode-pill mode-history";
+            modeBadge.textContent = "Historical Snapshot (as_of day " + activeAsOf + ")";
+            btnAsofLive.hidden = false;
+            statusMeta.textContent = "Viewing end-of-day " + String(summaryData.day) + " posture";
+          } else {
+            modeBadge.className = "mode-pill mode-live";
+            modeBadge.textContent = "Live Fleet";
+            btnAsofLive.hidden = true;
+            statusMeta.textContent = "Fleet synchronized (day " + String(summaryData.day) + ")";
+          }
+          modeBadge.hidden = false;
           fleetPanel.hidden = false;
         } catch (netErr) {
           if (reqId !== requestCounter) {
             return;
           }
-          showError("Network error while contacting Exposure service: " + String(netErr && netErr.message ? netErr.message : netErr));
+          showAuthError("Network error while contacting Exposure service: " + String(netErr && netErr.message ? netErr.message : netErr));
         } finally {
           if (reqId === requestCounter) {
             loadingEl.hidden = true;
@@ -806,18 +983,39 @@
         }
       }
 
+      function applyAsOfInput() {
+        if (!hasOpened) {
+          return;
+        }
+        var raw = asofInput.value.trim();
+        if (raw === "") {
+          loadFleet(activeToken, ecoSelect.value, "");
+          return;
+        }
+        if (!/^(0|[1-9][0-9]*)$/.test(raw)) {
+          asofHint.textContent = "As-Of Day must be a non-negative integer (e.g. 0, 12) or empty for Live.";
+          asofHint.hidden = false;
+          return;
+        }
+        loadFleet(activeToken, ecoSelect.value, raw);
+      }
+
       btnOpen.addEventListener("click", function () {
         activeToken = tokenInput.value;
+        activeAsOf = "";
+        asofInput.value = "";
         hasOpened = true;
-        loadFleet(activeToken, ecoSelect.value);
+        loadFleet(activeToken, ecoSelect.value, "");
       });
 
       tokenInput.addEventListener("keydown", function (ev) {
         if (ev.key === "Enter") {
           ev.preventDefault();
           activeToken = tokenInput.value;
+          activeAsOf = "";
+          asofInput.value = "";
           hasOpened = true;
-          loadFleet(activeToken, ecoSelect.value);
+          loadFleet(activeToken, ecoSelect.value, "");
         }
       });
 
@@ -825,14 +1023,29 @@
         var tok = hasOpened ? activeToken : tokenInput.value;
         hasOpened = true;
         activeToken = tok;
-        loadFleet(tok, ecoSelect.value);
+        loadFleet(tok, ecoSelect.value, activeAsOf);
       });
 
       ecoSelect.addEventListener("change", function () {
         if (!hasOpened) {
           return;
         }
-        loadFleet(activeToken, ecoSelect.value);
+        loadFleet(activeToken, ecoSelect.value, activeAsOf);
+      });
+
+      btnAsofApply.addEventListener("click", applyAsOfInput);
+      asofInput.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          applyAsOfInput();
+        }
+      });
+
+      btnAsofLive.addEventListener("click", function () {
+        asofInput.value = "";
+        if (hasOpened) {
+          loadFleet(activeToken, ecoSelect.value, "");
+        }
       });
     })();
   </script>
