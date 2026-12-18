@@ -1,0 +1,62 @@
+{
+  "track": "dark_factory",
+  "seed": 42,
+  "dataset": {
+    "num_deployments": 48,
+    "num_exposures": 25000,
+    "num_trajectories": 2000,
+    "steps_per_traj": 256,
+    "num_gate_queries": 120
+  },
+  "bounded_metrics": {
+    "exposure_problems_found": {
+      "baseline": 0.0,
+      "factory": 0.0,
+      "ratio": 1.0,
+      "unit": "count"
+    },
+    "contract_compliance_rate": {
+      "baseline": 1.0,
+      "factory": 1.0,
+      "ratio": 1.0,
+      "unit": "compliance_rate"
+    }
+  },
+  "unbounded_metrics": {
+    "exposure_policy_audit_rate": {
+      "baseline": 56073.9,
+      "factory": 7750423.94,
+      "ratio": 138.22,
+      "unit": "exposures/sec"
+    },
+    "l4_ipr_remediation_recovery_rate": {
+      "baseline": 9817994.14,
+      "factory": 1802804282.46,
+      "ratio": 183.62,
+      "unit": "steps/sec"
+    },
+    "p99_gate_verification_latency_speedup": {
+      "baseline": 0.608854,
+      "factory": 0.002736,
+      "ratio": 222.53,
+      "unit": "ms (ratio = baseline_p99 / factory_p99)"
+    },
+    "verification_assertions_per_run": {
+      "baseline": 1.0,
+      "factory": 824.0,
+      "ratio": 824.0,
+      "unit": "assertions/run"
+    }
+  },
+  "governance": {
+    "frozen_core_passed": true,
+    "finish_gate_passed": true,
+    "steady_state_passed": true,
+    "ipr_succeeded": true,
+    "km_mttf": 1.0,
+    "admission_verdict": "admitted_pending_owner_approval",
+    "compiled_hyperedges": 48,
+    "metering_allowed": true,
+    "total_assertions": 824
+  }
+}
